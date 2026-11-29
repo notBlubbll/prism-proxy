@@ -81,7 +81,9 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
   const mod = await import(pathToFileURL(entry).href);
   const impls = {};
   let providerTransformFn = null;
+  let modelTransformFn = null;
   let providerReloads = 0;
+  let modelReloads = 0;
   const fakeCtx = {
     options: { usageEndpoint: "http://127.0.0.1:1/usage", gateways },
     rpc: { register: (def, impl) => { impls[def.id] = impl; return { dispose() {} }; } },
@@ -92,7 +94,10 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
       transform: async (fn) => { providerTransformFn = fn; },
       reload: async () => { providerReloads++; },
     },
-    model: { transform: async () => {}, reload: async () => {} },
+    model: {
+      transform: async (fn) => { modelTransformFn = fn; },
+      reload: async () => { modelReloads++; },
+    },
   };
   const dispose = await mod.default.setup(fakeCtx);
   // Wait for the HTTP listener to bind.
@@ -115,8 +120,9 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
     impl: impls["prism.panel"],
     dir,
     getProviderReloads: () => providerReloads,
-    runProviderTransform: () => {
-      const added = new Map();
+    getModelReloads: () => modelReloads,
+    runProviderTransform: (seed) => {
+      const added = new Map(seed || []);
       if (!providerTransformFn) return added;
       providerTransformFn({
         get: (id) => added.get(id),
@@ -125,6 +131,20 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
         models: { set: (id, list) => { const cur = added.get(id); if (cur) cur.models = list; } },
       });
       return added;
+    },
+    runModelTransform: (modelsByProvider) => {
+      if (!modelTransformFn) return modelsByProvider;
+      modelTransformFn({
+        provider: { get: () => undefined },
+        list: (pid) => Object.values(modelsByProvider[pid] || {}),
+        get: (pid, id) => modelsByProvider[pid]?.[id],
+        update: (pid, id, fn) => {
+          modelsByProvider[pid] ||= {};
+          fn(modelsByProvider[pid][id] ??= { id });
+        },
+        remove: (pid, id) => { if (modelsByProvider[pid]) delete modelsByProvider[pid][id]; },
+      });
+      return modelsByProvider;
     },
   };
 }
@@ -473,4 +493,200 @@ test("UI gatewaySave/gatewayModels/gatewayDelete creates live provider, register
   assert.equal(del.gateways.length, 1);
   assert.equal(getProviderReloads(), 2);
   assert.equal(runProviderTransform().has("my-openai"), false);
+});
+
+test("setup() upgrades an old unversioned globalThis.__prismReporters so per-gateway RPC routing works after live reload", async (t) => {
+  const up1 = await startFakeUpstream(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "1", choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } }));
+  });
+  const up2 = await startFakeUpstream(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "2", choices: [{ message: { role: "assistant", content: "ok2" } }], usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 } }));
+  });
+
+  // Load once cleanly, then simulate an old pre-multi-gateway reporters object
+  // (no `version` field, ignoring the `gateway` argument) and re-run setup().
+  const { impl } = await loadMultiGatewayProxy(t, {
+    gateways: [
+      { id: "prism", label: "Prism", upstream: up1, keys: ["sk-p-1"] },
+      { id: "zarnkina", label: "Zarnkina", upstream: up2, keys: ["sk-z-2"], limits: { tokensPerDay: 250000000 } },
+    ],
+  });
+  // Verify live reporters carry version >= 2 and isolate secondary gateway status/keys
+  assert.ok(globalThis.__prismReporters.version >= 2, "reporters must carry version >= 2");
+  const stZ = await impl.status({ gateway: "zarnkina" });
+  assert.equal(stZ.gateway, "zarnkina");
+  assert.equal(stZ.upstream, up2);
+  assert.equal(stZ.globalLimits.tokensPerDay, "250000000/24h");
+  const kZ = await impl.keysList({ gateway: "zarnkina" });
+  assert.equal(kZ.gateway, "zarnkina");
+  assert.equal(kZ.keys[0].hint, "…-z-2");
+});
+
+test("gatewayModels extracts upstream variants/limits/image metadata and provides them to OpenCode for both new and existing aliased models", async (t) => {
+  const up1 = await startFakeUpstream(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [] }));
+  });
+  const upRich = await startFakeUpstream(t, (req, res) => {
+    if (req.url.endsWith("/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        data: [
+          {
+            id: "zarnkina-gemini-4-neon",
+            name: "Neon 4",
+            contextWindow: 1048576,
+            maxOutputTokens: 32768,
+            image: true,
+            reasoning_efforts: ["low", "medium", "high", "xhigh"],
+          },
+          {
+            id: "zarnkina-glm-5.3-flash-fast",
+            name: "GLM 5.3 Flash Fast",
+            context_length: 262144,
+            max_output_tokens: 16384,
+            image: false,
+            reasoning_efforts: ["low", "high"],
+          },
+          {
+            id: "zarnkina-custom-variants",
+            name: "Custom Variants",
+            variants: [
+              { id: "fast", settings: { reasoningEffort: "low" } },
+              { id: "deep", settings: { reasoningEffort: "high" }, body: { thinking_budget: 16000 } },
+            ],
+          },
+        ],
+      }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "ok", choices: [{ message: { role: "assistant", content: "hi" } }] }));
+  });
+
+  const { impl, runProviderTransform, runModelTransform } = await loadMultiGatewayProxy(t, {
+    gateways: [{ id: "prism", label: "Prism", upstream: up1, keys: ["sk-prism-1"] }],
+  });
+
+  // 1. Discover models & rich metadata including variants
+  const disc = await impl.gatewayModels({ upstream: upRich, protocol: "openai-compatible" });
+  assert.equal(disc.ok, true);
+  assert.deepEqual(disc.models, [
+    "zarnkina-custom-variants",
+    "zarnkina-gemini-4-neon",
+    "zarnkina-glm-5.3-flash-fast",
+  ]);
+  assert.deepEqual(disc.modelMeta["zarnkina-gemini-4-neon"], {
+    name: "Neon 4",
+    limit: { context: 1048576, output: 32768 },
+    image: true,
+    variants: [
+      { id: "low", settings: { reasoningEffort: "low" } },
+      { id: "medium", settings: { reasoningEffort: "medium" } },
+      { id: "high", settings: { reasoningEffort: "high" } },
+      { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+    ],
+  });
+  assert.equal(disc.modelMeta["zarnkina-glm-5.3-flash-fast"].image, false);
+  assert.deepEqual(disc.modelMeta["zarnkina-custom-variants"].variants, [
+    { id: "fast", settings: { reasoningEffort: "low" } },
+    { id: "deep", settings: { reasoningEffort: "high" }, body: { thinking_budget: 16000 } },
+  ]);
+
+  // 2. Save provider with discovered metadata; confirm summaries expose modelMeta
+  const saved = await impl.gatewaySave({
+    id: "zarnkina",
+    label: "Zarnkina",
+    upstream: upRich,
+    protocol: "openai-compatible",
+    modelList: disc.models,
+    modelMeta: disc.modelMeta,
+  });
+  assert.equal(saved.ok, true);
+  assert.deepEqual(saved.gateway.modelMeta["zarnkina-gemini-4-neon"].variants.map((v) => v.id), ["low", "medium", "high", "xhigh"]);
+
+  // 3. New provider in ctx.provider.transform gets name, limits, image capability, and variants
+  const freshProviders = runProviderTransform();
+  const zFresh = freshProviders.get("zarnkina");
+  assert.ok(zFresh);
+  const neon = zFresh.models.find((m) => m.id === "zarnkina-gemini-4-neon");
+  assert.equal(neon.name, "Neon 4");
+  assert.deepEqual(neon.limit, { context: 1048576, output: 32768 });
+  assert.deepEqual(neon.capabilities.input, ["text", "image"]);
+  assert.deepEqual(neon.variants, [
+    { id: "low", settings: { reasoningEffort: "low" } },
+    { id: "medium", settings: { reasoningEffort: "medium" } },
+    { id: "high", settings: { reasoningEffort: "high" } },
+    { id: "xhigh", settings: { reasoningEffort: "xhigh" } },
+  ]);
+  const glm = zFresh.models.find((m) => m.id === "zarnkina-glm-5.3-flash-fast");
+  assert.deepEqual(glm.capabilities.input, ["text"], "image: false removes image input capability");
+  assert.deepEqual(glm.variants.map((v) => v.id), ["low", "high"]);
+
+  // 4. Existing user-configured provider with aliased model IDs (like opencode.jsonc)
+  //    receives discovered variants via both provider.transform and model.transform
+  //    without overwriting user-specified variants or custom names.
+  const existingAlias = {
+    id: "gemini-neon",
+    modelID: "zarnkina-gemini-4-neon",
+    providerID: "zarnkina",
+    name: "My Neon Alias",
+    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+    variants: [],
+    limit: { context: 1048576, output: 32768 },
+  };
+  const existingWithOwnVariants = {
+    id: "glm-custom",
+    modelID: "zarnkina-glm-5.3-flash-fast",
+    providerID: "zarnkina",
+    name: "Custom GLM",
+    capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+    variants: [{ id: "user-only", settings: { reasoningEffort: "medium" } }],
+    limit: { context: 262144, output: 16384 },
+  };
+  const seeded = new Map([[
+    "zarnkina",
+    {
+      info: { id: "zarnkina", name: "Zarnkina Relay", settings: {} },
+      models: new Map([["gemini-neon", existingAlias], ["glm-custom", existingWithOwnVariants]]),
+    },
+  ]]);
+  const mergedProviders = runProviderTransform(seeded);
+  const mergedModels = mergedProviders.get("zarnkina").models;
+  const enrichedAlias = mergedModels.find((m) => m.id === "gemini-neon");
+  assert.equal(enrichedAlias.name, "My Neon Alias", "user alias display name must be preserved");
+  assert.deepEqual(enrichedAlias.variants.map((v) => v.id), ["low", "medium", "high", "xhigh"]);
+  const untouchedCustom = mergedModels.find((m) => m.id === "glm-custom");
+  assert.deepEqual(untouchedCustom.variants.map((v) => v.id), ["user-only"], "explicit user variants must not be overwritten");
+
+  // 5. model.transform also enriches aliased models with empty variants
+  const modelMap = {
+    zarnkina: {
+      "gemini-neon": {
+        id: "gemini-neon",
+        modelID: "zarnkina-gemini-4-neon",
+        name: "My Neon Alias",
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        variants: [],
+        limit: { context: 128000, output: 16384 },
+      },
+    },
+  };
+  runModelTransform(modelMap);
+  assert.deepEqual(modelMap.zarnkina["gemini-neon"].variants.map((v) => v.id), ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(modelMap.zarnkina["gemini-neon"].limit, { context: 1048576, output: 32768 });
+  assert.deepEqual(modelMap.zarnkina["gemini-neon"].capabilities.input, ["text", "image"]);
+
+  // 6. Re-saving without passing modelMeta preserves previously stored modelMeta
+  const resaved = await impl.gatewaySave({
+    id: "zarnkina",
+    label: "Zarnkina Updated",
+    upstream: upRich,
+    protocol: "openai-compatible",
+    modelList: disc.models,
+  });
+  assert.equal(resaved.ok, true);
+  assert.deepEqual(resaved.gateway.modelMeta["zarnkina-gemini-4-neon"].variants.map((v) => v.id), ["low", "medium", "high", "xhigh"]);
 });

@@ -74,13 +74,14 @@ function statusSignalFor(gwId) {
   }
   return pair;
 }
-// Known configured gateways (from plugin options and/or live status().gateways).
+// Known configured gateways (from plugin options, gateways.json via RPC, and/or status().gateways).
 const [knownGateways, setKnownGateways] = createSignal([]);
+let lastSelectedGateway = null;
 // Last fetched panel snapshots cached per gateway at module scope so switching
 // sessions or tabs renders immediately with current data instead of flashing
 // "…" / empty tables for 5s+.
 function makeCache() {
-  return { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0 };
+  return { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0, keysFile: null };
 }
 const panelCache = makeCache();
 const gatewayCaches = new Map();
@@ -274,7 +275,7 @@ function viewStateFor(gwId) {
 }
 
 function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel, gwOpts = {}) {
-  const initialGwId = gwOpts.gatewayId || null;
+  const initialGwId = gwOpts.gatewayId || lastSelectedGateway || null;
   const icons = gwOpts.icons || {};
   const dialogs = gwOpts.dialogs || null;
   const toasts = gwOpts.toasts || null;
@@ -423,10 +424,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       document.head.appendChild(s);
     }
     s.textContent = `
-      .prism-dlg-form { display:flex; flex-direction:column; gap:12px; width:100%; max-width:100%; min-width:0; box-sizing:border-box; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
-      .prism-dlg-form > * { min-width:0; }
-      .prism-dlg-grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; width:100%; }
-      .prism-dlg-grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; width:100%; }
+      .prism-dlg-form { display:flex; flex-direction:column; gap:12px; width:100%; max-width:100%; min-width:0; flex:1; min-height:0; overflow-y:auto; overflow-x:hidden; padding:2px 16px 12px; box-sizing:border-box; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
+      .prism-dlg-form > * { min-width:0; flex-shrink:0; }
+      .prism-dlg-grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; width:100%; }
+      .prism-dlg-grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; width:100%; }
       .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; max-width:100%; }
       .prism-dlg-form [data-component=text-input-v2],
       .prism-dlg-form [data-component=select-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
@@ -434,23 +435,26 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       .prism-dlg-form .prism-dlg-numeric input { font-variant-numeric:tabular-nums; }
       .prism-dlg-label { font-size:11px; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); }
       .prism-dlg-hint { font-size:11px; color:var(--v2-text-text-faint); line-height:1.4; }
+      .prism-dlg-route { font-family:var(--v2-font-family-code,monospace); font-size:11px; color:var(--v2-text-text-muted); background:var(--v2-background-bg-layer-01); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-sm,4px); padding:4px 8px; user-select:all; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .prism-dlg-section { border-top:1px solid var(--v2-border-border-muted); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
-      .prism-dlg-textarea { width:100%; box-sizing:border-box; min-height:64px; padding:6px 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); font-family:var(--v2-font-family-code,monospace); font-size:12px; resize:vertical; }
+      .prism-dlg-textarea { width:100%; box-sizing:border-box; min-height:68px; padding:6px 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); font-family:var(--v2-font-family-code,monospace); font-size:12px; resize:vertical; }
       .prism-dlg-chips { display:flex; flex-wrap:wrap; gap:4px; max-height:110px; overflow:auto; padding:4px 0; }
       .prism-dlg-chip { font:inherit; font-size:11px; padding:2px 7px; border-radius:var(--radius-sm,4px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); cursor:pointer; }
       .prism-dlg-chip:hover { background:var(--v2-overlay-simple-overlay-hover); }
       .prism-dlg-chip[data-selected="true"] { background:var(--v2-state-bg-success); border-color:var(--v2-state-border-success); color:var(--v2-state-fg-success); }
-      .prism-dlg-cand { display:grid; grid-template-columns:minmax(0,1fr) 74px auto; gap:6px; align-items:center; }
+      .prism-dlg-cand { display:grid; grid-template-columns:minmax(0,1fr) 82px auto; gap:6px; align-items:center; }
       .prism-dlg-error { font-size:12px; color:var(--v2-state-fg-danger); }
       .prism-dlg-footer { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
       .prism-dlg-footer-right { display:flex; align-items:center; gap:6px; margin-left:auto; }
       .prism-dlg-backdrop { position:fixed; inset:0; background:var(--v2-overlay-simple-overlay-scrim,rgba(0,0,0,.45)); display:grid; place-items:center; z-index:9999; padding:16px; }
-      .prism-dlg-card { width:min(540px,100%); max-height:90vh; overflow:auto; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
+      .prism-dlg-card { width:min(640px,100%); max-height:90vh; overflow:hidden; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px 0; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
+      .prism-dlg-card > :not(.prism-dlg-form) { padding-inline:16px; box-sizing:border-box; }
     `;
   }
 
   function switchGateway(nextId) {
     if (!nextId) return;
+    lastSelectedGateway = nextId;
     setActiveGw(nextId);
     const vs = activeView();
     win = vs.win;
@@ -460,16 +464,21 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     setKeysOpen(vs.keysOpen);
     const c = cacheForActive();
     data = c.data;
+    error = null;
     sessions = c.sessions;
     keys = c.keys;
     pins = c.pins;
     slots = c.slots;
     overflowActive = c.overflowActive;
+    pingOut.textContent = "";
+    pingText = "";
+    setCopyState(false);
     keySig = "";
+    lastList = "";
     renderSessions();
     renderKeys();
     paint();
-    void refresh(true);
+    void refresh(true, true);
   }
 
   function makeDialogInput({ label, value, setValue, type = "text", placeholder = "", disabled = false, numeric = false }) {
@@ -543,6 +552,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const [tpdVal, setTpdVal] = createSignal(isEdit && existing.limits?.tokensPerDay ? formatSpacedInt(existing.limits.tokensPerDay) : "");
     const [modelsText, setModelsText] = createSignal(isEdit && Array.isArray(existing.modelList) ? existing.modelList.join("\n") : "");
     const [discovered, setDiscovered] = createSignal([]);
+    const [discoveredMeta, setDiscoveredMeta] = createSignal(
+      isEdit && existing.modelMeta && typeof existing.modelMeta === "object" ? { ...existing.modelMeta } : {}
+    );
     const [fetchingModels, setFetchingModels] = createSignal(false);
     const [fetchNote, setFetchNote] = createSignal("");
 
@@ -590,14 +602,22 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       }), isEdit ? "ID cannot be changed after creation." : "Used as providerID/<model> in OpenCode."));
       form.appendChild(idRow);
 
-      // Upstream URL
-      form.appendChild(makeFieldBlock("Upstream Base URL", makeDialogInput({
+      // Upstream URL + local proxy endpoint hint
+      const upBlock = makeFieldBlock("Upstream Base URL", makeDialogInput({
         label: "Upstream Base URL",
         type: "url",
         placeholder: "https://api.openai.com/v1",
         value: upstreamVal,
         setValue: setUpstreamVal,
-      }), "Full base URL up to /v1 (e.g. https://openrouter.ai/api/v1)."));
+      }), "Full base URL up to /v1 (e.g. https://openrouter.ai/api/v1).");
+      if (isEdit && existing.localBaseURL) {
+        const routeEl = document.createElement("div");
+        routeEl.className = "prism-dlg-route";
+        routeEl.textContent = `Proxy URL: ${existing.localBaseURL}`;
+        routeEl.title = "Local proxy URL registered for this provider in OpenCode";
+        upBlock.appendChild(routeEl);
+      }
+      form.appendChild(upBlock);
 
       // Protocol + API Key
       const connRow = document.createElement("div");
@@ -686,8 +706,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
               protocol: protocolVal(),
             });
             const list = Array.isArray(res?.models) ? res.models : [];
+            const meta = res?.modelMeta && typeof res.modelMeta === "object" ? res.modelMeta : {};
             setDiscovered(list);
-            setFetchNote(list.length ? `Found ${list.length} model(s). Click chips below to add/remove.` : "Upstream returned 0 models.");
+            setDiscoveredMeta((prev) => ({ ...prev, ...meta }));
+            const withVariants = list.filter((mid) => Array.isArray(meta[mid]?.variants) && meta[mid].variants.length > 0).length;
+            const variantSuffix = withVariants ? ` (${withVariants} with variants)` : "";
+            setFetchNote(list.length ? `Found ${list.length} model(s)${variantSuffix}. Click chips below to add/remove.` : "Upstream returned 0 models.");
           } catch (e) {
             setFetchNote("Fetch failed: " + ((e && e.message) || "unreachable"));
           } finally {
@@ -731,7 +755,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "prism-dlg-chip";
-          chip.textContent = mid;
+          const mInfo = discoveredMeta()?.[mid];
+          const vIds = Array.isArray(mInfo?.variants) ? mInfo.variants.map((v) => v?.id).filter(Boolean) : [];
+          chip.textContent = vIds.length ? `${mid} (${vIds.length}v)` : mid;
+          if (vIds.length) chip.title = `Variants: ${vIds.join(", ")}`;
           if (selected.has(mid)) chip.setAttribute("data-selected", "true");
           chip.onclick = () => toggleDiscoveredModel(mid);
           chipsBox.appendChild(chip);
@@ -928,6 +955,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
           setSaving(true);
           try {
+            const selectedModels = parseModels();
+            const metaSnapshot = discoveredMeta();
+            const modelMeta = {};
+            for (const mid of selectedModels) {
+              if (metaSnapshot && metaSnapshot[mid]) modelMeta[mid] = metaSnapshot[mid];
+            }
+            if (models?.auto?.candidates) {
+              for (const c of models.auto.candidates) {
+                if (c?.model && metaSnapshot && metaSnapshot[c.model]) modelMeta[c.model] = metaSnapshot[c.model];
+              }
+            }
             const res = await panel.gatewaySave({
               id,
               label: nameVal().trim() || id,
@@ -935,7 +973,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
               protocol: protocolVal(),
               apiKey: apiKeyVal().trim() || undefined,
               limits,
-              modelList: parseModels(),
+              modelList: selectedModels,
+              modelMeta: Object.keys(modelMeta).length ? modelMeta : undefined,
               models,
             });
             if (Array.isArray(res?.gateways)) setKnownGateways(res.gateways);
@@ -964,7 +1003,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         return createComponent(ui.Dialog, {
           title,
           description,
-          size: "normal",
+          size: "large",
           children: form,
           footer: footerEl,
         });
@@ -992,26 +1031,22 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     }
   }
 
-  // ---- gateway tabs (auto-shown when >1 gateway is configured) ------------
-  // Removed outright when <=1 gateway exists (same precedent as renderKeyFilter)
-  // so single-provider setups see zero extra chrome.
+  // ---- provider bar (always visible at top: [Provider tabs ...] [+]) ------
   const gwBar = document.createElement("div");
   gwBar.className = "prism-gateways";
   gwBar.setAttribute("role", "tablist");
   gwBar.setAttribute("aria-label", "Configured providers");
+  root.appendChild(gwBar);
   let gwBarSig = "";
   createEffect(() => {
-    const list = knownGateways();
-    const cur = currentGwId() || list[0]?.id || null;
+    const rawList = knownGateways();
+    const list = rawList.length
+      ? rawList
+      : [{ id: "prism", label: "Prism", primary: true, upstream: "", routePrefix: "/v1" }];
+    const cur = currentGwId() || list[0]?.id || "prism";
     const sig = JSON.stringify([list.map((g) => [g.id, g.label]), cur]);
     if (sig === gwBarSig) return;
     gwBarSig = sig;
-    if (list.length <= 1) {
-      gwBar.remove();
-      gwBar.textContent = "";
-      return;
-    }
-    if (!gwBar.parentNode) root.insertBefore(gwBar, style.nextSibling);
     gwBar.textContent = "";
     for (const g of list) {
       const btn = document.createElement("button");
@@ -1021,7 +1056,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       btn.textContent = g.label || g.id;
       btn.setAttribute("aria-selected", String(g.id === cur));
       btn.setAttribute("aria-controls", bodyId);
-      btn.title = `${g.label || g.id} (${g.routePrefix || "/v1"} -> ${g.upstream || ""})`;
+      btn.title = `${g.label || g.id}${g.upstream ? ` (${g.routePrefix || "/v1"} -> ${g.upstream})` : ""}`;
       btn.onclick = () => {
         if (g.id === cur) return;
         switchGateway(g.id);
@@ -1177,8 +1212,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     label: "Configure provider",
     variant: "ghost",
     size: "small",
-    onClick: () => {
-      const list = knownGateways();
+    onClick: async () => {
+      // Refresh gateway metadata first so Configure always reflects the latest
+      // saved limits, modelList, upstream URL, and auto-router config.
+      let list = knownGateways();
+      try {
+        const res = await panel.gateways();
+        if (Array.isArray(res?.gateways) && res.gateways.length) {
+          setKnownGateways(res.gateways);
+          list = res.gateways;
+        }
+      } catch {}
       const curId = currentGwId() || list[0]?.id || "prism";
       let found = list.find((g) => g.id === curId) || list[0];
       if (!found) {
@@ -1204,18 +1248,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       openProviderDialog(found);
     },
   });
-  const addProviderBtn = iconAction(() => "Add provider", {
-    icon: icons.plus || "plus",
-    label: "Add provider",
-    variant: "ghost",
-    size: "small",
-    onClick: () => openProviderDialog(null),
-  });
   const refreshBtn = iconAction(() => "Refresh usage", {
     icon: "refresh", label: "Refresh usage", variant: "ghost", size: "small",
-    get busy() { return refreshing(); }, onClick: () => refresh(),
+    get busy() { return refreshing(); }, onClick: () => refresh(true, true),
   });
-  head.append(configBtn, addProviderBtn, refreshBtn);
+  head.append(configBtn, refreshBtn);
   root.appendChild(head);
 
   const live = document.createElement("section");
@@ -1303,19 +1340,30 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   createEffect(() => {
     const status = activeStatus();
     if (!status?.globalLimits || !status.global) {
+      live.hidden = false;
       rates.textContent = "Live counters unavailable";
       rateRows.clear();
       return;
     }
     const count = Math.max(1, status.keys || 1);
     const visible = new Set();
-    const specs = [
-      ["RPM", "requests", "used", /^(\d+)\/([\d.]+)s$/, "seconds"],
-      ["TPM", "tokens", "tokensUsed", /^(\d+)\/([\d.]+)s$/, "seconds"],
-    ];
+    const specs = [];
+    if (status.globalLimits.requests && status.globalLimits.requests !== "off") {
+      specs.push(["RPM", "requests", "used", /^(\d+)\/([\d.]+)s$/, "seconds"]);
+    }
+    if (status.globalLimits.tokens && status.globalLimits.tokens !== "off") {
+      specs.push(["TPM", "tokens", "tokensUsed", /^(\d+)\/([\d.]+)s$/, "seconds"]);
+    }
     if (status.globalLimits.tokensPerDay && status.globalLimits.tokensPerDay !== "off") {
       specs.push(["Tokens / day", "tokensPerDay", "dayTokensUsed", /^(\d+)\/([\d.]+)h$/, "hours"]);
     }
+    if (!specs.length) {
+      live.hidden = true;
+      rates.replaceChildren();
+      rateRows.clear();
+      return;
+    }
+    live.hidden = false;
     for (let slot = 1; slot <= count; slot++) {
       if (keyView() !== "all" && keyView() !== String(slot)) continue;
       const snapshot = status.global[`global|${slot}`] ?? (count === 1 ? status.global.global : undefined);
@@ -1345,7 +1393,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         track.hidden = !limit;
         if (!limit) {
           row.removeAttribute("title");
-          value.textContent = rawSpec === "off" ? "Off" : "Unavailable";
+          value.textContent = "Unavailable";
           continue;
         }
         const cap = Number(limit[1]) / count;
@@ -1501,16 +1549,27 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   let catalogError = false;
   let usedIds = null;
   let lastList = "";
+  function activeModelCatalog() {
+    if (isPrimaryGw()) return catalog;
+    const gw = knownGateways().find((g) => g.id === currentGwId());
+    if (!gw) return [];
+    const list = [...(Array.isArray(gw.modelList) ? gw.modelList : [])];
+    if (gw.autoConfig?.candidates) {
+      for (const c of gw.autoConfig.candidates) if (c?.model && !list.includes(c.model)) list.push(c.model);
+    }
+    return list;
+  }
   function showUnused() {
-    const ids = catalog && usedIds ? catalog.filter(id => !usedIds.has(id)) : null;
+    const activeCat = activeModelCatalog();
+    const ids = activeCat && usedIds ? activeCat.filter(id => !usedIds.has(id)) : null;
     unusedHeading.textContent = ids ? `Unused models (${ids.length})` : "Unused models";
     if (!unused.open) return;
     const query = searchQuery().trim().toLowerCase();
     const matches = (ids || []).filter(id => `${id} ${displayModel(id)}`.toLowerCase().includes(query));
     const notes = [];
-    if (catalogError) notes.push(catalog ? "Sync failed. Showing last synced catalog." : "Model catalog unavailable.");
+    if (isPrimaryGw() && catalogError) notes.push(catalog ? "Sync failed. Showing last synced catalog." : "Model catalog unavailable.");
     if (!usedIds) notes.push("Waiting for usage data.");
-    else if (!catalog && !catalogError) notes.push("Loading model catalog…");
+    else if (isPrimaryGw() && !catalog && !catalogError) notes.push("Loading model catalog…");
     else if (ids && !matches.length) notes.push(query ? "No matching unused models." : "No unused models in this range.");
     catalogNote.textContent = notes.join(" ");
     const signature = JSON.stringify(matches);
@@ -2032,6 +2091,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   function renderKeys() {
     paintKeysOpen();
+    const keyFileLabel = cacheForActive().keysFile
+      ? cacheForActive().keysFile.split(/[\\/]/).pop()
+      : (isPrimaryGw() ? "keys.json" : `keys.${currentGwId()}.json`);
+    keyNote.textContent = `saved to ${keyFileLabel} - each session sticks to one key`;
     keyList.textContent = "";
     if (keys.length === 0) {
       const empty = document.createElement("div");
@@ -2324,7 +2387,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       return;
     }
     if (!data) {
-      cardValues.requests.textContent = "…";
+      for (const [k, v] of Object.entries(cardValues)) v.textContent = k === "requests" ? "…" : "—";
+      footer.textContent = "";
       return;
     }
 
@@ -2405,33 +2469,41 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   let inFlight = false;
-  async function refresh(initial = false) {
+  let refreshSeq = 0;
+  async function refresh(initial = false, force = false) {
     // On the initial call from buildPanel(), Solid hasn't attached `root` to
     // the document yet (`root.isConnected` is false until render() returns).
     // Skipping that call used to force the panel to sit empty/stale for a full
     // `refreshMs` (5s) interval every time a session mounted. Only skip later
     // interval ticks while the panel is hidden/detached, and never kill the
     // timer (mobile.cached keeps the instance alive across tab switches).
-    if (!initial && !root.isConnected) return;
-    if (inFlight) return;
-    if (Date.now() >= catalogDue) void syncCatalog();
+    if (!initial && !force && !root.isConnected) return;
+    if (inFlight && !force) return;
+    if (isPrimaryGw() && Date.now() >= catalogDue) void syncCatalog();
+    const seq = ++refreshSeq;
     inFlight = true;
     setRefreshing(true);
     const gwId = currentGwId();
     const gwArg = gwId && !isPrimaryGw() ? { gateway: gwId } : {};
     const cache = cacheForActive();
     try {
-      // Reuse the live primary `proxyStatus()` signal if it was just fetched;
-      // for secondary gateways (or when not yet populated) fetch live status.
-      const liveStatus = isPrimaryGw() ? activeStatus() : null;
-      const [usageResult, keysResult, statusResult, limitsResult] = await Promise.allSettled([
+      // Reuse the live primary `proxyStatus()` signal on background polls;
+      // always fetch fresh status on forced switches or for secondary gateways.
+      const liveStatus = !force && isPrimaryGw() ? activeStatus() : null;
+      const calls = [
         panel.usage(gwArg),
         panel.keysList(gwArg),
         liveStatus ? Promise.resolve(liveStatus) : panel.status(gwArg),
         panel.limits({}),
-      ]);
-      // Discard stale responses if the user switched gateway tabs while in flight.
-      if (currentGwId() !== gwId) return;
+      ];
+      if (initial || force || knownGateways().length <= 1) calls.push(panel.gateways());
+      const [usageResult, keysResult, statusResult, limitsResult, gwResult] = await Promise.allSettled(calls);
+      if (gwResult && gwResult.status === "fulfilled" && Array.isArray(gwResult.value?.gateways) && gwResult.value.gateways.length) {
+        setKnownGateways(gwResult.value.gateways);
+      }
+      // Discard stale responses if the user switched gateway tabs or a newer
+      // forced refresh overtook this request while in flight.
+      if (seq !== refreshSeq || currentGwId() !== gwId) return;
       if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
       data = usageResult.value;
       cache.data = data;
@@ -2439,6 +2511,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       if (limitsResult?.status === "fulfilled") setPlanLimits(limitsResult.value);
       if (keysResult.status === "fulfilled") {
         const kj = keysResult.value;
+        if (kj.file) cache.keysFile = kj.file;
         if (Array.isArray(kj.sessions)) {
           sessions = kj.sessions;
           cache.sessions = sessions;
@@ -2451,7 +2524,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           cache.pins = pins;
           // Re-render only when something the rows show has changed, so an open
           // Edit is not rebuilt by the 5-second poll.
-          const sig = JSON.stringify([keys, pins, sessionId(), gwId]);
+          const sig = JSON.stringify([keys, pins, sessionId(), gwId, cache.keysFile]);
           if (sig !== keySig) {
             keySig = sig;
             renderKeys();
@@ -2488,11 +2561,14 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         cache.overflowActive = overflowActive;
       }
     } catch (e) {
+      if (seq !== refreshSeq || currentGwId() !== gwId) return;
       error = (e && e.message) || "unreachable";
       slots = {};
     } finally {
-      inFlight = false;
-      setRefreshing(false);
+      if (seq === refreshSeq) {
+        inFlight = false;
+        setRefreshing(false);
+      }
     }
     paint();
   }
@@ -2506,7 +2582,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
 module.exports = {
   default: Plugin.define({
-    i18n: { en: { title: "Prism usage", heading: "Usage" } },
+    i18n: { en: { title: "Proxy", heading: "Usage" } },
     icons: { pause: PAUSE_ICON_SVG, play: PLAY_ICON_SVG, plus: PLUS_ICON_SVG, sliders: SLIDERS_ICON_SVG },
     setup(ctx) {
       // Only used now to build the key-reveal URL: that one route deliberately
@@ -2592,6 +2668,13 @@ module.exports = {
       window.addEventListener('blur',publishFocus);
       window.addEventListener('focus',publishFocus);
 
+      // Hydrate configured/UI-managed providers immediately on setup so the
+      // provider bar survives file-watcher reloads without needing to click
+      // Configure or Add first.
+      void panel.gateways().then((res) => {
+        if (Array.isArray(res?.gateways) && res.gateways.length) setKnownGateways(res.gateways);
+      }).catch(() => {});
+
       // Proxy retry state for the pill: poll status over RPC once a second,
       // skipping a tick if the previous call hasn't finished yet so slow
       // networks never pile up overlapping requests in the client queue.
@@ -2657,10 +2740,8 @@ module.exports = {
       ctx.provide(Contract.define("prism.working"), working);
       ctx.add(ComposerPill, { id: "working", order: 5, show: working.show });
 
-      const primaryTitle = () => {
-        const list = knownGateways();
-        return list.length > 0 && list[0].label ? list[0].label : ctx.t("title");
-      };
+      // Keep the sidebar tab title independent of whichever provider is first.
+      const primaryTitle = () => ctx.t("title");
       const primaryTab = {
         id: "usage",
         get title() { return primaryTitle(); },
@@ -2739,7 +2820,7 @@ module.exports = {
         id: "usage",
         title: primaryTitle(),
         icon: "status",
-        description: "tokens · cost · tps",
+        description: "providers · usage · limits",
         run: open,
       }));
 

@@ -101,6 +101,75 @@ function normalizeModels(models, index) {
   return { auto };
 }
 
+function normalizeVariantEntry(raw) {
+  if (typeof raw === "string") {
+    const id = raw.trim();
+    if (!id) return null;
+    return { id, settings: { reasoningEffort: id } };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
+  const out = { id };
+  if (raw.settings && typeof raw.settings === "object" && !Array.isArray(raw.settings)) {
+    out.settings = structuredClone(raw.settings);
+  }
+  if (raw.headers && typeof raw.headers === "object" && !Array.isArray(raw.headers)) {
+    const headers = {};
+    for (const [k, v] of Object.entries(raw.headers)) {
+      if (typeof v === "string") headers[k] = v;
+    }
+    if (Object.keys(headers).length) out.headers = headers;
+  }
+  if (raw.body && typeof raw.body === "object" && !Array.isArray(raw.body)) {
+    out.body = structuredClone(raw.body);
+  }
+  return out;
+}
+
+export function normalizeModelMetaEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (typeof raw.name === "string" && raw.name.trim()) out.name = raw.name.trim();
+  const limitSrc = raw.limit && typeof raw.limit === "object" ? raw.limit : {};
+  const ctx = Number(limitSrc.context);
+  const outTok = Number(limitSrc.output);
+  if ((Number.isFinite(ctx) && ctx > 0) || (Number.isFinite(outTok) && outTok > 0)) {
+    out.limit = {};
+    if (Number.isFinite(ctx) && ctx > 0) out.limit.context = Math.round(ctx);
+    if (Number.isFinite(outTok) && outTok > 0) out.limit.output = Math.round(outTok);
+  }
+  if (typeof raw.image === "boolean") out.image = raw.image;
+  if (Array.isArray(raw.variants)) {
+    const seen = new Set();
+    const variants = [];
+    for (const v of raw.variants) {
+      const norm = normalizeVariantEntry(v);
+      if (norm && !seen.has(norm.id)) {
+        seen.add(norm.id);
+        variants.push(norm);
+      }
+    }
+    if (variants.length) out.variants = variants;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+export function normalizeModelMetaMap(raw, index) {
+  if (raw == null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    fail(index, '"modelMeta" must be an object mapping model IDs to metadata');
+  }
+  const out = {};
+  for (const [rawId, entry] of Object.entries(raw)) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) continue;
+    const norm = normalizeModelMetaEntry(entry);
+    if (norm) out[id] = norm;
+  }
+  return out;
+}
+
 export function normalizeGateway(raw, index) {
   if (!raw || typeof raw !== "object") fail(index, "must be an object");
   if (typeof raw.id !== "string" || !ID_RE.test(raw.id)) {
@@ -125,6 +194,7 @@ export function normalizeGateway(raw, index) {
     }
     modelList = [...new Set(raw.modelList.map((m) => m.trim()).filter(Boolean))];
   }
+  const modelMeta = normalizeModelMetaMap(raw.modelMeta, index);
   return {
     id: raw.id,
     label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : raw.id,
@@ -134,6 +204,7 @@ export function normalizeGateway(raw, index) {
     keys: Array.isArray(raw.keys) ? raw.keys.map((k) => String(k).trim()).filter(Boolean) : null,
     limits: normalizeLimits(raw.limits, index),
     modelList,
+    modelMeta,
     models: normalizeModels(raw.models, index),
   };
 }

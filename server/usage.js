@@ -19,29 +19,105 @@ function managedProviderIds() {
   return ids;
 }
 
-function buildModelInfo(providerID, modelID, pkg, editor, displayName) {
+function normalizeVariants(variants) {
+  if (!Array.isArray(variants) || !variants.length) return [];
+  const seen = new Set();
+  const out = [];
+  for (const v of variants) {
+    if (typeof v === "string") {
+      const id = v.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push({ id, settings: { reasoningEffort: id } });
+      }
+      continue;
+    }
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const id = typeof v.id === "string" ? v.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const entry = { id };
+    if (v.settings && typeof v.settings === "object" && !Array.isArray(v.settings)) {
+      entry.settings = structuredClone(v.settings);
+    }
+    if (v.headers && typeof v.headers === "object" && !Array.isArray(v.headers)) {
+      entry.headers = structuredClone(v.headers);
+    }
+    if (v.body && typeof v.body === "object" && !Array.isArray(v.body)) {
+      entry.body = structuredClone(v.body);
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
   const lookupPool = pkg === MESSAGES ? ["anthropic", "openai"] : ["openai", "anthropic"];
   let template = null;
   for (const pid of lookupPool) {
     const t = editor.get?.(pid)?.models?.get?.(modelID);
     if (t) { template = t; break; }
   }
+  const capabilities = template?.capabilities
+    ? structuredClone(template.capabilities)
+    : { input: ["text", "image"], output: ["text"], tools: true };
+  if (meta && typeof meta.image === "boolean") {
+    const curInput = Array.isArray(capabilities.input) ? capabilities.input.slice() : ["text"];
+    if (!curInput.includes("text")) curInput.unshift("text");
+    const hasImage = curInput.includes("image");
+    if (meta.image && !hasImage) curInput.push("image");
+    if (!meta.image && hasImage) capabilities.input = curInput.filter((x) => x !== "image");
+    else capabilities.input = curInput;
+  }
+  const limit = template?.limit ? structuredClone(template.limit) : { context: 128000, output: 16384 };
+  if (meta?.limit) {
+    if (Number.isFinite(meta.limit.context) && meta.limit.context > 0) limit.context = meta.limit.context;
+    if (Number.isFinite(meta.limit.output) && meta.limit.output > 0) limit.output = meta.limit.output;
+  }
+  const metaVariants = normalizeVariants(meta?.variants);
+  const variants = metaVariants.length
+    ? metaVariants
+    : (template?.variants ? structuredClone(template.variants) : []);
   return {
     id: modelID,
     modelID,
     providerID,
-    name: displayName || template?.name || modelID,
+    name: displayName || meta?.name || template?.name || modelID,
     package: pkg,
-    capabilities: template?.capabilities
-      ? structuredClone(template.capabilities)
-      : { input: ["text", "image"], output: ["text"], tools: true },
-    variants: template?.variants ? structuredClone(template.variants) : [],
+    capabilities,
+    variants,
     time: template?.time ? structuredClone(template.time) : { released: 0 },
     cost: template?.cost ? structuredClone(template.cost) : [],
     status: "active",
     enabled: true,
-    limit: template?.limit ? structuredClone(template.limit) : { context: 128000, output: 16384 },
+    limit,
   };
+}
+
+function enrichExistingModel(model, meta) {
+  if (!model || !meta) return model;
+  const copy = structuredClone(model);
+  const metaVariants = normalizeVariants(meta.variants);
+  if (metaVariants.length && (!Array.isArray(copy.variants) || copy.variants.length === 0)) {
+    copy.variants = metaVariants;
+  }
+  if (meta.limit) {
+    if (!copy.limit) copy.limit = { context: 128000, output: 16384 };
+    if ((!copy.limit.context || copy.limit.context === 128000) && Number.isFinite(meta.limit.context) && meta.limit.context > 0) {
+      copy.limit.context = meta.limit.context;
+    }
+    if ((!copy.limit.output || copy.limit.output === 16384) && Number.isFinite(meta.limit.output) && meta.limit.output > 0) {
+      copy.limit.output = meta.limit.output;
+    }
+  }
+  if (typeof meta.image === "boolean" && copy.capabilities) {
+    const curInput = Array.isArray(copy.capabilities.input) ? copy.capabilities.input.slice() : ["text"];
+    if (!curInput.includes("text")) curInput.unshift("text");
+    copy.capabilities.input = meta.image
+      ? (curInput.includes("image") ? curInput : [...curInput, "image"])
+      : curInput.filter((x) => x !== "image");
+  }
+  return copy;
 }
 // Root aliases appended by the proxy sometimes have no capabilities metadata.
 const rootChat = new Map([
@@ -232,17 +308,18 @@ export default {
           const pkg = PROTOCOL_PACKAGES[gw.protocol] || CHAT;
           const localBaseURL = gw.localBaseURL || `${proxyOrigin}${gw.routePrefix || `/gw/${gw.id}/v1`}`;
           const modelIds = new Set(Array.isArray(gw.modelList) ? gw.modelList : []);
+          const metaMap = gw.modelMeta && typeof gw.modelMeta === "object" ? gw.modelMeta : {};
           const autoCfg = gw.autoConfig;
           if (autoCfg?.candidates) {
             for (const c of autoCfg.candidates) if (c?.model) modelIds.add(c.model);
           }
           const models = [];
           if (autoCfg?.id) {
-            models.push(buildModelInfo(gw.id, autoCfg.id, pkg, editor, `Auto Router (${autoCfg.id})`));
+            models.push(buildModelInfo(gw.id, autoCfg.id, pkg, editor, `Auto Router (${autoCfg.id})`, null));
           }
           for (const mid of modelIds) {
             if (autoCfg?.id && mid === autoCfg.id) continue;
-            models.push(buildModelInfo(gw.id, mid, pkg, editor));
+            models.push(buildModelInfo(gw.id, mid, pkg, editor, null, metaMap[mid]));
           }
           const existing = editor.get?.(gw.id);
           if (existing) {
@@ -252,8 +329,22 @@ export default {
               p.package = pkg;
               p.settings = { ...(p.settings || {}), baseURL: localBaseURL, apiKey: p.settings?.apiKey || "managed-by-proxy" };
             });
-            if (models.length && typeof editor.models?.set === "function") {
-              editor.models.set(gw.id, models);
+            // Merge new/auto models into existing user-configured models instead
+            // of wiping models defined in opencode.json(c), and enrich existing
+            // models (matched by id or upstream modelID alias) with discovered
+            // variants / limits without overriding explicit user variants.
+            if ((models.length || Object.keys(metaMap).length) && typeof editor.models?.set === "function") {
+              const merged = new Map();
+              if (existing.models && typeof existing.models.forEach === "function") {
+                existing.models.forEach((m, k) => {
+                  const meta = metaMap[m?.modelID] || metaMap[m?.id] || metaMap[k];
+                  merged.set(k, meta ? enrichExistingModel(m, meta) : m);
+                });
+              }
+              for (const m of models) {
+                if (!merged.has(m.id)) merged.set(m.id, m);
+              }
+              editor.models.set(gw.id, [...merged.values()]);
             }
           } else {
             editor.add({
@@ -275,6 +366,45 @@ export default {
     }
 
     await ctx.model.transform(editor => {
+      // Also apply discovered metadata (variants, limits, image support) for
+      // non-primary gateways during model.transform. This ensures models loaded
+      // from opencode.json(c) — including aliased IDs whose `modelID` points at
+      // an upstream model ID — always receive their upstream variants even if
+      // provider.transform ran before user model overrides were merged.
+      for (const gw of activeGateways()) {
+        if (gw.primary) continue;
+        const metaMap = gw.modelMeta && typeof gw.modelMeta === "object" ? gw.modelMeta : null;
+        if (!metaMap || !Object.keys(metaMap).length) continue;
+        const listed = typeof editor.list === "function" ? editor.list(gw.id) : [];
+        if (!Array.isArray(listed)) continue;
+        for (const m of listed) {
+          if (!m?.id) continue;
+          const meta = metaMap[m.modelID] || metaMap[m.id];
+          if (!meta) continue;
+          const metaVariants = normalizeVariants(meta.variants);
+          const needsVariants = metaVariants.length > 0 && (!Array.isArray(m.variants) || m.variants.length === 0);
+          const needsCtx = meta.limit?.context > 0 && (!m.limit?.context || m.limit.context === 128000);
+          const needsOut = meta.limit?.output > 0 && (!m.limit?.output || m.limit.output === 16384);
+          const needsImg = typeof meta.image === "boolean" && Array.isArray(m.capabilities?.input) && m.capabilities.input.includes("image") !== meta.image;
+          if (!needsVariants && !needsCtx && !needsOut && !needsImg) continue;
+          editor.update(gw.id, m.id, (model) => {
+            if (needsVariants) model.variants = structuredClone(metaVariants);
+            if (needsCtx || needsOut) {
+              model.limit = { context: 128000, output: 16384, ...(model.limit || {}) };
+              if (needsCtx) model.limit.context = meta.limit.context;
+              if (needsOut) model.limit.output = meta.limit.output;
+            }
+            if (needsImg && model.capabilities) {
+              const curInput = Array.isArray(model.capabilities.input) ? model.capabilities.input.slice() : ["text"];
+              if (!curInput.includes("text")) curInput.unshift("text");
+              model.capabilities.input = meta.image
+                ? (curInput.includes("image") ? curInput : [...curInput, "image"])
+                : curInput.filter((x) => x !== "image");
+            }
+          });
+        }
+      }
+
       const provider = editor.provider.get("prism");
       if (!provider) return;
       const primaryGw = activeGateways().find((g) => g.primary);
@@ -319,7 +449,7 @@ export default {
 
     const onGatewaysChanged = async () => {
       if (typeof ctx.provider?.reload === "function") await ctx.provider.reload();
-      else if (typeof ctx.model?.reload === "function") await ctx.model.reload();
+      if (typeof ctx.model?.reload === "function") await ctx.model.reload();
     };
     const listeners = (globalThis.__prismGatewayListeners ||= new Set());
     listeners.add(onGatewaysChanged);

@@ -41,7 +41,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import usagePlugin from "./server/usage.js";
-import { normalizeGateway, normalizeGatewayList } from "./server/gateway-config.js";
+import { normalizeGateway, normalizeGatewayList, normalizeModelMetaEntry } from "./server/gateway-config.js";
 import { AutoRouter } from "./server/auto-router.js";
 const policyModule = new URL('./queue-policy.mjs', import.meta.url);
 if (globalThis.__prismHotReloading) policyModule.searchParams.set('reload', Date.now());
@@ -1052,6 +1052,7 @@ function persistSavedGateways() {
         keysFile: g.keysFile,
         limits: g.limits,
         modelList: g.modelList,
+        modelMeta: g.modelMeta && Object.keys(g.modelMeta).length ? g.modelMeta : undefined,
         models: g.models,
       })),
       deleted: [...gatewayState.deletedIds],
@@ -1098,6 +1099,7 @@ function makeImplicitPrimaryRuntime() {
     isPrimary: true,
     protocol: "openai-responses",
     modelList: [],
+    modelMeta: {},
     autoConfig: null,
     upstream: UPSTREAM,
     upstreamPath: UPSTREAM_PATH,
@@ -1140,6 +1142,7 @@ function makeGatewayRuntime(cfg, isPrimary, existing) {
     rt.label = cfg.label;
     rt.protocol = cfg.protocol || "openai-responses";
     rt.modelList = Array.isArray(cfg.modelList) ? cfg.modelList.slice() : [];
+    rt.modelMeta = cfg.modelMeta && typeof cfg.modelMeta === "object" ? structuredClone(cfg.modelMeta) : {};
     rt.autoConfig = cfg.models?.auto ? structuredClone(cfg.models.auto) : null;
     rt.upstream = upstreamUrl;
     rt.upstreamPath = upstreamPath;
@@ -1174,6 +1177,7 @@ function makeGatewayRuntime(cfg, isPrimary, existing) {
   rt.label = cfg.label;
   rt.protocol = cfg.protocol || "openai-compatible";
   rt.modelList = Array.isArray(cfg.modelList) ? cfg.modelList.slice() : [];
+  rt.modelMeta = cfg.modelMeta && typeof cfg.modelMeta === "object" ? structuredClone(cfg.modelMeta) : {};
   rt.autoConfig = cfg.models?.auto ? structuredClone(cfg.models.auto) : null;
   rt.upstream = upstreamUrl;
   rt.upstreamPath = upstreamPath;
@@ -1224,6 +1228,7 @@ function gatewaySummaries() {
       localBaseURL: `${origin}${routePrefix}`,
       keyCount: rt.keyPool.length,
       modelList: Array.isArray(rt.modelList) ? rt.modelList.slice() : [],
+      modelMeta: rt.modelMeta && typeof rt.modelMeta === "object" ? structuredClone(rt.modelMeta) : {},
       autoConfig: rt.autoConfig ? structuredClone(rt.autoConfig) : null,
       limits: rt.isPrimary
         ? {
@@ -1254,6 +1259,24 @@ function saveGatewayConfig(input) {
   const primary = primaryGateway();
   const existing = gatewayState.runtimes.get(norm.id);
   const isPrimary = existing ? existing.isPrimary : norm.id === primary.id;
+  // Preserve previously discovered model metadata (variants, limits, display
+  // names, vision flags) across saves when the caller edits other fields
+  // without re-fetching, while letting explicit input.modelMeta override.
+  const prevMeta = existing?.modelMeta && typeof existing.modelMeta === "object" ? existing.modelMeta : {};
+  const mergedMeta = { ...prevMeta, ...(norm.modelMeta || {}) };
+  if (norm.modelList.length) {
+    const keepIds = new Set(norm.modelList);
+    if (norm.models?.auto?.candidates) {
+      for (const c of norm.models.auto.candidates) if (c?.model) keepIds.add(c.model);
+    }
+    const pruned = {};
+    for (const [mid, meta] of Object.entries(mergedMeta)) {
+      if (keepIds.has(mid)) pruned[mid] = meta;
+    }
+    norm.modelMeta = pruned;
+  } else {
+    norm.modelMeta = mergedMeta;
+  }
   const prevLimSig = existing ? JSON.stringify(existing.limits || null) : null;
   const rt = makeGatewayRuntime(norm, isPrimary, existing);
   gatewayState.runtimes.set(norm.id, rt);
@@ -1289,6 +1312,9 @@ function saveGatewayConfig(input) {
   persistSavedGateways();
   log(`gateway "${norm.id}" saved (${norm.protocol} -> ${norm.upstream}, models=${norm.modelList.length}, auto=${norm.models?.auto ? norm.models.auto.id : "off"})`);
   notifyGatewaysChanged();
+  if (!isPrimary && norm.modelList.length && Object.keys(norm.modelMeta || {}).length === 0) {
+    void refreshGatewayMetadata(rt).catch(() => {});
+  }
   const summaries = gatewaySummaries();
   return {
     ok: true,
@@ -1315,6 +1341,82 @@ function deleteGatewayConfig(id) {
   log(`gateway "${target.id}" deleted`);
   notifyGatewaysChanged();
   return { ok: true, gateways: gatewaySummaries() };
+}
+
+function extractModelMeta(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const raw = {};
+  const name = entry.name || entry.display_name || entry.displayName;
+  if (typeof name === "string" && name.trim()) raw.name = name.trim();
+
+  const ctx = entry.contextWindow ?? entry.context_window ?? entry.context_length
+    ?? entry.max_context_tokens ?? entry.max_context_length ?? entry.input_token_limit
+    ?? entry.limit?.context ?? entry.limits?.context ?? entry.top_provider?.context_length;
+  const out = entry.maxOutputTokens ?? entry.max_output_tokens ?? entry.max_completion_tokens
+    ?? entry.output_token_limit ?? entry.limit?.output ?? entry.limits?.output
+    ?? entry.top_provider?.max_completion_tokens;
+  if ((Number.isFinite(Number(ctx)) && Number(ctx) > 0) || (Number.isFinite(Number(out)) && Number(out) > 0)) {
+    raw.limit = {};
+    if (Number.isFinite(Number(ctx)) && Number(ctx) > 0) raw.limit.context = Number(ctx);
+    if (Number.isFinite(Number(out)) && Number(out) > 0) raw.limit.output = Number(out);
+  }
+
+  if (typeof entry.image === "boolean") {
+    raw.image = entry.image;
+  } else if (typeof entry.vision === "boolean") {
+    raw.image = entry.vision;
+  } else if (typeof entry.capabilities?.vision === "boolean") {
+    raw.image = entry.capabilities.vision;
+  } else if (Array.isArray(entry.capabilities?.input)) {
+    raw.image = entry.capabilities.input.includes("image");
+  } else if (Array.isArray(entry.architecture?.input_modalities)) {
+    raw.image = entry.architecture.input_modalities.includes("image");
+  } else if (Array.isArray(entry.input_modalities)) {
+    raw.image = entry.input_modalities.includes("image");
+  }
+
+  const variants = [];
+  const seen = new Set();
+  const pushVariant = (v) => {
+    if (typeof v === "string") {
+      const id = v.trim();
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      variants.push({ id, settings: { reasoningEffort: id } });
+      return;
+    }
+    if (!v || typeof v !== "object" || Array.isArray(v)) return;
+    const id = typeof v.id === "string" ? v.id.trim() : "";
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    variants.push(v);
+  };
+  if (Array.isArray(entry.variants)) {
+    for (const v of entry.variants) pushVariant(v);
+  } else if (entry.variants && typeof entry.variants === "object") {
+    for (const [id, cfg] of Object.entries(entry.variants)) {
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) pushVariant(id);
+      else if (cfg.settings || cfg.headers || cfg.body) pushVariant({ id, ...cfg });
+      else pushVariant({ id, settings: cfg });
+    }
+  }
+  const effortLists = [
+    entry.reasoning_efforts,
+    entry.reasoningEfforts,
+    entry.supported_reasoning_efforts,
+    entry.supported_effort_levels,
+    entry.effort_levels,
+    entry.capabilities?.reasoning?.effort,
+    entry.capabilities?.reasoning_efforts,
+  ];
+  for (const list of effortLists) {
+    if (Array.isArray(list)) {
+      for (const eff of list) pushVariant(eff);
+    }
+  }
+  if (variants.length) raw.variants = variants;
+
+  return normalizeModelMetaEntry(raw);
 }
 
 async function discoverGatewayModels(input = {}) {
@@ -1353,10 +1455,48 @@ async function discoverGatewayModels(input = {}) {
     }
     const j = JSON.parse(text);
     const arr = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : [];
-    const ids = [...new Set(arr.map((e) => (typeof e === "string" ? e : e?.id)).filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim()))].sort();
-    return { ok: true, models: ids };
+    const idSet = new Set();
+    const modelMeta = {};
+    for (const entry of arr) {
+      const id = typeof entry === "string" ? entry.trim() : (typeof entry?.id === "string" ? entry.id.trim() : "");
+      if (!id) continue;
+      idSet.add(id);
+      const meta = extractModelMeta(entry);
+      if (meta) modelMeta[id] = meta;
+    }
+    const ids = [...idSet].sort();
+    return { ok: true, models: ids, modelMeta };
   } catch (e) {
     return { ok: false, status: 502, error: e?.message || "failed to reach upstream /models" };
+  }
+}
+
+async function refreshGatewayMetadata(rt) {
+  if (!rt || rt.isPrimary) return false;
+  const res = await discoverGatewayModels({ gateway: rt.id });
+  if (!res.ok || !res.modelMeta || !Object.keys(res.modelMeta).length) return false;
+  const prev = rt.modelMeta && typeof rt.modelMeta === "object" ? rt.modelMeta : {};
+  const next = { ...prev, ...res.modelMeta };
+  if (JSON.stringify(next) === JSON.stringify(prev)) return false;
+  rt.modelMeta = next;
+  const saved = gatewayState.savedConfigs.get(rt.id);
+  if (saved) {
+    saved.modelMeta = structuredClone(next);
+    persistSavedGateways();
+  }
+  notifyGatewaysChanged();
+  return true;
+}
+
+function scheduleGatewayMetadataRefresh() {
+  for (const rt of gatewayState.runtimes.values()) {
+    if (rt.isPrimary) continue;
+    // Only auto-refresh metadata for gateways that actually track models or
+    // have been saved via the UI (avoids unexpected background /models probes
+    // against test stubs that only handle chat completions).
+    const hasModels = (Array.isArray(rt.modelList) && rt.modelList.length > 0) || Boolean(rt.autoConfig);
+    if (!hasModels && !gatewayState.savedConfigs.has(rt.id)) continue;
+    void refreshGatewayMetadata(rt).catch(() => {});
   }
 }
 
@@ -4138,9 +4278,11 @@ async function runPing(config) {
 // ---- server ----------------------------------------------------------------
 
 async function startServer(port, mode) {
+  globalThis.__prismHandle = handle;
   const server = createServer();
   server.on("request", (req, res) => {
-    handle(req, res).catch((err) => {
+    const fn = globalThis.__prismHandle || handle;
+    fn(req, res).catch((err) => {
       log(`handler crash: ${err?.stack || err}`);
       try {
         if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
@@ -4150,7 +4292,8 @@ async function startServer(port, mode) {
   });
   server.on("checkContinue", (req, res) => {
     try { res.writeContinue(); } catch {}
-    handle(req, res).catch(() => {});
+    const fn = globalThis.__prismHandle || handle;
+    fn(req, res).catch(() => {});
   });
   server.on("clientError", (err, socket) => {
     try { socket.end("HTTP/1.1 400 Bad Request\r\n\r\n"); } catch {}
@@ -4340,14 +4483,24 @@ export default {
     // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
     // through JSON keeps the RPC responses strictly identical to the HTTP ones.
     const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
-    const reporters = (globalThis.__prismReporters ||= {
-      usageReport, statusReport, keysReport, applyKeysUpdate, runPing, limitsReport,
-      gatewaySummaries, saveGatewayConfig, deleteGatewayConfig, discoverGatewayModels,
-    });
-    reporters.gatewaySummaries ||= gatewaySummaries;
-    reporters.saveGatewayConfig ||= saveGatewayConfig;
-    reporters.deleteGatewayConfig ||= deleteGatewayConfig;
-    reporters.discoverGatewayModels ||= discoverGatewayModels;
+    // Bump REPORTERS_VERSION whenever the reporter signatures or return shapes
+    // change (e.g. single-gateway -> multi-gateway `{ gateway }` parameter).
+    // Because all live traffic state (__prismUsage, __prismKeyPool,
+    // __prismGlobalLimiters, __prismSessionActivity, __prismProxyState,
+    // __prismGatewayState) lives on globalThis, upgrading an older reporters
+    // bundle in-place keeps reading the live instance's real state while
+    // picking up the new multi-gateway handler implementations immediately on
+    // file-watcher reload.
+    const REPORTERS_VERSION = 3;
+    if (!globalThis.__prismReporters || (globalThis.__prismReporters.version || 0) < REPORTERS_VERSION) {
+      globalThis.__prismReporters = {
+        version: REPORTERS_VERSION,
+        usageReport, statusReport, keysReport, applyKeysUpdate, runPing, limitsReport,
+        gatewaySummaries, saveGatewayConfig, deleteGatewayConfig, discoverGatewayModels,
+      };
+    }
+    globalThis.__prismHandle = handle;
+    const reporters = globalThis.__prismReporters;
     const rejectRpc = (context, result) => {
       const rejected = context?.error?.("rejected", result.error, { status: result.status, error: result.error });
       if (rejected) throw rejected;
@@ -4408,6 +4561,7 @@ export default {
     // Catalog sync, session scheduling and the model transform live in the same
     // package and run in the same server, so one install covers both.
     const disposeUsage = await usagePlugin.setup(ctx);
+    scheduleGatewayMetadataRefresh();
     return () => {
       try { disposeUsage?.(); } catch {}
     };
