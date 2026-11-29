@@ -41,6 +41,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import usagePlugin from "./server/usage.js";
+import { normalizeGatewayList } from "./server/gateway-config.js";
+import { AutoRouter } from "./server/auto-router.js";
 const policyModule = new URL('./queue-policy.mjs', import.meta.url);
 if (globalThis.__prismHotReloading) policyModule.searchParams.set('reload', Date.now());
 const { requestWindow, chooseTicket } = await import(policyModule.href);
@@ -285,22 +287,39 @@ function replaceArray(arr, next) {
 }
 const usage = (globalThis.__prismUsage ||= { since: Date.now(), records: [], lifetime: {}, loaded: false });
 
-function loadUsage() {
-  if (usage.loaded) return;
-  usage.loaded = true;
+function normalizeGatewayArg(gw) {
+  if (!gw) return primaryGateway();
+  if (typeof gw === "string") {
+    const resolved = resolveGateway(gw);
+    if (!resolved) throw new Error(`unknown gateway "${gw}"`);
+    return resolved;
+  }
+  return gw;
+}
+
+function usageStoreFor(gw) {
+  const target = normalizeGatewayArg(gw);
+  if (target.isPrimary) return { store: usage, file: USAGE_FILE, logFile: USAGE_LOG };
+  return { store: target.usage, file: target.usageFile, logFile: target.usageLog };
+}
+
+function loadUsage(gw) {
+  const { store, file, logFile } = usageStoreFor(gw);
+  if (store.loaded) return;
+  store.loaded = true;
   try {
-    const snap = JSON.parse(fs.readFileSync(USAGE_FILE, "utf8"));
-    if (snap?.since) usage.since = snap.since;
-    if (snap?.lifetime) usage.lifetime = snap.lifetime;
+    const snap = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (snap?.since) store.since = snap.since;
+    if (snap?.lifetime) store.lifetime = snap.lifetime;
   } catch {}
   try {
     const cutoff = Date.now() - USAGE_RETENTION_MS;
-    const lines = fs.readFileSync(USAGE_LOG, "utf8").split("\n");
+    const lines = fs.readFileSync(logFile, "utf8").split("\n");
     for (const line of lines) {
       if (!line.trim()) continue;
       try {
         const r = JSON.parse(line);
-        if (r && r.t >= cutoff) usage.records.push(r);
+        if (r && r.t >= cutoff) store.records.push(r);
       } catch {}
     }
   } catch {}
@@ -311,17 +330,17 @@ function loadUsage() {
   // cost stay). The new method always writes `sr`, which is how the two are told
   // apart, so this runs once and then finds nothing.
   let cleared = 0;
-  for (const r of usage.records) {
+  for (const r of store.records) {
     if (!r.seed && !("sr" in r) && r.gm) {
       delete r.gm;
       cleared++;
     }
   }
   if (cleared > 0) {
-    for (const lt of Object.values(usage.lifetime)) if (lt) lt.genMs = 0;
+    for (const lt of Object.values(store.lifetime)) if (lt) lt.genMs = 0;
     try {
-      fs.writeFileSync(USAGE_LOG, usage.records.map((r) => JSON.stringify(r)).join("\n") + "\n");
-      fs.writeFileSync(USAGE_FILE, JSON.stringify({ since: usage.since, lifetime: usage.lifetime }));
+      fs.writeFileSync(logFile, store.records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      fs.writeFileSync(file, JSON.stringify({ since: store.since, lifetime: store.lifetime }));
     } catch (e) {
       log(`could not rewrite usage log: ${e?.message || e}`);
     }
@@ -329,35 +348,39 @@ function loadUsage() {
   }
 }
 
-let usageSaveTimer = null;
-function saveUsageSoon() {
-  if (usageSaveTimer) return;
-  usageSaveTimer = setTimeout(() => {
-    usageSaveTimer = null;
+const usageSaveTimers = new Map();
+function saveUsageSoon(gw) {
+  const { store, file } = usageStoreFor(gw);
+  const key = file;
+  if (usageSaveTimers.has(key)) return;
+  const timer = setTimeout(() => {
+    usageSaveTimers.delete(key);
     if (retired) return;
     try {
-      fs.writeFileSync(USAGE_FILE, JSON.stringify({ since: usage.since, lifetime: usage.lifetime }));
+      fs.writeFileSync(file, JSON.stringify({ since: store.since, lifetime: store.lifetime }));
     } catch {}
   }, 2000);
-  try { usageSaveTimer.unref?.(); } catch {}
+  usageSaveTimers.set(key, timer);
+  try { timer.unref?.(); } catch {}
 }
 
-function appendUsageRecord(rec) {
-  usage.records.push(rec);
+function appendUsageRecord(rec, gw) {
+  const { store, logFile } = usageStoreFor(gw);
+  store.records.push(rec);
   try {
     try {
-      if (fs.statSync(USAGE_LOG).size > USAGE_LOG_MAX_BYTES) fs.truncateSync(USAGE_LOG, 0);
+      if (fs.statSync(logFile).size > USAGE_LOG_MAX_BYTES) fs.truncateSync(logFile, 0);
     } catch {}
-    fs.appendFileSync(USAGE_LOG, JSON.stringify(rec) + "\n");
+    fs.appendFileSync(logFile, JSON.stringify(rec) + "\n");
   } catch {}
-  const lt = (usage.lifetime[rec.m] = usage.lifetime[rec.m] || { requests: 0, input: 0, output: 0, reasoning: 0, cached: 0, genMs: 0 });
+  const lt = (store.lifetime[rec.m] = store.lifetime[rec.m] || { requests: 0, input: 0, output: 0, reasoning: 0, cached: 0, genMs: 0 });
   lt.requests++;
   lt.input += rec.i || 0;
   lt.output += rec.o || 0;
   lt.reasoning += rec.r || 0;
   lt.cached += rec.c || 0;
   lt.genMs += rec.gm || 0;
-  saveUsageSoon();
+  saveUsageSoon(gw);
 }
 
 // Stored per request:
@@ -365,7 +388,7 @@ function appendUsageRecord(rec) {
 //   gm   - first -> last text frame (the generation window). Zero when there were
 //          fewer than two text frames, which leaves the request out of tok/s.
 //   ms   - total wall time, kept for latency only.
-function recordUsage(model, result, ms, slot = 0, imageRequest = false) {
+function recordUsage(model, result, ms, slot = 0, imageRequest = false, gw = null) {
   if (!model || !result || result.status !== 200) return;
   const u = result.usage ?? parseUsageFromText(result.tail);
   if (!u && !imageRequest) return;
@@ -387,7 +410,7 @@ function recordUsage(model, result, ms, slot = 0, imageRequest = false) {
     ttft,
     sr: t.sawReasoning ? 1 : 0,
     ms: Math.max(0, Math.round(ms)),
-  });
+  }, gw);
   return u && u.prompt + u.completion;
 }
 
@@ -448,12 +471,13 @@ function parseUsageFromText(text) {
   };
 }
 
-function pruneUsage() {
+function pruneUsage(gw) {
+  const { store } = usageStoreFor(gw);
   const cutoff = Date.now() - USAGE_RETENTION_MS;
-  if (usage.records.length === 0) return;
+  if (store.records.length === 0) return;
   let i = 0;
-  while (i < usage.records.length && usage.records[i].t < cutoff) i++;
-  if (i > 0) usage.records.splice(0, i);
+  while (i < store.records.length && store.records[i].t < cutoff) i++;
+  if (i > 0) store.records.splice(0, i);
 }
 
 // Requests shorter than this are left out of tok/s: a handful of tokens over a few
@@ -462,7 +486,8 @@ const MIN_TPS_TOKENS = 16;
 const MIN_TPS_WINDOW_MS = 250;
 
 // slot: only records that were served on that key (1-based); undefined = all keys.
-function windowStats(model, since, slot) {
+function windowStats(model, since, slot, gw) {
+  const { store } = usageStoreFor(gw);
   const acc = { requests: 0, input: 0, output: 0, reasoning: 0, cached: 0, seeded: 0, cost: 0 };
   let realMs = 0, realReq = 0;
   let realIn = 0, realCache = 0;
@@ -470,7 +495,7 @@ function windowStats(model, since, slot) {
   let ttftSum = 0, ttftN = 0;
   const rates = [];
   let lastRate = 0;
-  for (const r of usage.records) {
+  for (const r of store.records) {
     if (r.t < since) continue;
     if (model && r.m !== model) continue;
     // Totals leave out retired models, so the overview shows only what is offered.
@@ -532,8 +557,10 @@ function windowStats(model, since, slot) {
   return acc;
 }
 
-function usageReport() {
-  pruneUsage();
+function usageReport(gw) {
+  const target = normalizeGatewayArg(gw);
+  const { store } = usageStoreFor(target);
+  pruneUsage(target);
   const now = Date.now();
   const d = new Date(now);
   const windows = {
@@ -544,28 +571,28 @@ function usageReport() {
     "30d": now - 30 * 24 * 60 * 60 * 1000,
     all: 0,
   };
-  const out = { since: usage.since, updated: now, pricing: PRICING, windows: {}, models: {} };
+  const out = { gateway: target.id, since: store.since, updated: now, pricing: PRICING, windows: {}, models: {} };
   for (const [key, since] of Object.entries(windows)) {
-    out.windows[key] = windowStats(null, since);
+    out.windows[key] = windowStats(null, since, undefined, target);
     out.models[key] = {};
-    const names = new Set(usage.records.filter((r) => r.t >= since).map((r) => r.m));
-    for (const m of names) out.models[key][m] = windowStats(m, since);
+    const names = new Set(store.records.filter((r) => r.t >= since).map((r) => r.m));
+    for (const m of names) out.models[key][m] = windowStats(m, since, undefined, target);
   }
   // all-time also includes records pruned from disk, via the lifetime snapshot
   // Per key, so each key's own spend and traffic can be read. The panel shows the
   // combined `windows` and `models`; this is for looking at one key.
   out.perKey = {};
   for (const [key, since] of Object.entries(windows)) {
-    const slots = new Set(usage.records.filter((r) => r.t >= since).map((r) => r.k || 0));
+    const slots = new Set(store.records.filter((r) => r.t >= since).map((r) => r.k || 0));
     out.perKey[key] = {};
     for (const k of slots) {
       const models = {};
-      const names = new Set(usage.records.filter((r) => r.t >= since && (r.k || 0) === k).map((r) => r.m));
-      for (const m of names) models[m] = windowStats(m, since, k);
-      out.perKey[key][k] = { total: windowStats(null, since, k), models };
+      const names = new Set(store.records.filter((r) => r.t >= since && (r.k || 0) === k).map((r) => r.m));
+      for (const m of names) models[m] = windowStats(m, since, k, target);
+      out.perKey[key][k] = { total: windowStats(null, since, k, target), models };
     }
   }
-  out.lifetime = usage.lifetime;
+  out.lifetime = store.lifetime;
   return out;
 }
 
@@ -735,10 +762,40 @@ const LIMIT_FALLBACK = LIMITS.get("*") || null;
 const TOKEN_FALLBACK = TOKEN_LIMITS.get("*") || null;
 const GLOBAL_LIMITS = parseLimits(process.env.PRISM_PROXY_GLOBAL_LIMITS || GLOBAL_LIMITS_DEFAULT);
 const GLOBAL_TOKEN_LIMITS = parseLimits(process.env.PRISM_PROXY_GLOBAL_TOKEN_LIMITS || GLOBAL_TOKEN_LIMITS_DEFAULT);
-const GLOBAL_LIMIT = GLOBAL_LIMITS.get("global") || GLOBAL_LIMITS.get("*") || null;
-const GLOBAL_TOKEN_LIMIT = GLOBAL_TOKEN_LIMITS.get("global") || GLOBAL_TOKEN_LIMITS.get("*") || null;
+// Tokens-per-day budget (rolling window; see the ModelLimiter comment above).
+// Off by default, same "model=max/window" mini-language as the limits above,
+// e.g. "global=5000000/24h". Empty by default: unset unless configured.
+const GLOBAL_DAY_LIMITS_DEFAULT = "";
+const GLOBAL_DAY_LIMITS = parseLimits(process.env.PRISM_PROXY_GLOBAL_TOKENS_PER_DAY || GLOBAL_DAY_LIMITS_DEFAULT);
+// `let`, not `const`: setupGatewayOptions() (called from setup(ctx), before
+// startServer()) may override these three from `ctx.options.gateways[0]`.
+// Every read of these happens lazily inside a function (globalLimiterFor(),
+// statusReport(), the startup log line), never captured into a closure at
+// module-load time, so reassigning them here before the listener starts is
+// safe - see README "Multiple gateways" for why only the FIRST configured
+// gateway's limits are wired live this way.
+let GLOBAL_LIMIT = GLOBAL_LIMITS.get("global") || GLOBAL_LIMITS.get("*") || null;
+let GLOBAL_TOKEN_LIMIT = GLOBAL_TOKEN_LIMITS.get("global") || GLOBAL_TOKEN_LIMITS.get("*") || null;
+let GLOBAL_DAY_LIMIT = GLOBAL_DAY_LIMITS.get("global") || GLOBAL_DAY_LIMITS.get("*") || null;
 const pacePercent = Number(process.env.PRISM_PROXY_PACE_START_PERCENT || 80);
 const GLOBAL_PACE_START = Number.isFinite(pacePercent) && pacePercent >= 0 && pacePercent <= 100 ? pacePercent / 100 : 0.8;
+
+// Applies gateways[0].limits (rpm/tpm/tokensPerDay) from the plugin's
+// `options.gateways`, overriding the env-var-derived defaults above. Must run
+// before startServer() creates the global limiter (globalLimiterFor() reads
+// these lazily, so calling this from setup() before startServer() is in time,
+// but calling it after the first request would not retroactively change an
+// already-created limiter). No-op when `gateways` is absent/empty, which
+// keeps the plugin's documented backward-compatible default: unchanged env-
+// var-only behavior when the option is not set at all.
+function applyPrimaryGatewayLimits(gateway) {
+  if (!gateway) return;
+  const { rpm, tpm, tokensPerDay, dayWindowMs } = gateway.limits;
+  if (rpm > 0) GLOBAL_LIMIT = { max: rpm, windowMs: 60000 };
+  if (tpm > 0) GLOBAL_TOKEN_LIMIT = { max: tpm, windowMs: 60000 };
+  if (tokensPerDay > 0) GLOBAL_DAY_LIMIT = { max: tokensPerDay, windowMs: dayWindowMs || 24 * 60 * 60 * 1000 };
+  log(`gateway "${gateway.id}": limits overridden from plugin options (rpm=${rpm || "env"}, tpm=${tpm || "env"}, tokensPerDay=${tokensPerDay || "off"})`);
+}
 
 // Forecast one rolling window with no further admissions. A reservation must
 // fit the hard cap AND either fit the soft budget or finish its pacing gap.
@@ -766,16 +823,27 @@ function rollingWait(now, projected, cap, softCap, gapEnd, entries, windowMs, un
 }
 
 class ModelLimiter {
-  constructor(model, max, windowMs, tokenMax, tokenWindowMs, paceStart = 1) {
+  // dayMax/dayWindowMs generalize the RPM/TPM sliding windows above to a
+  // third, much longer dimension: a tokens-per-(rolling)-day budget. It is a
+  // ROLLING window (dayWindowMs, default 24h), not a calendar-day budget that
+  // resets at midnight: this reuses the exact same sliding-window machinery
+  // (rollingWait) as RPM/TPM instead of adding day-boundary/timezone logic,
+  // and it avoids the burst-at-midnight edge case a calendar reset has (every
+  // token freed at once at 00:00 instead of gradually through the day). See
+  // README "Tokens-per-day budget" for the tradeoffs of this choice.
+  constructor(model, max, windowMs, tokenMax, tokenWindowMs, paceStart = 1, dayMax = 0, dayWindowMs = 24 * 60 * 60 * 1000) {
     this.model = model;
     this.max = max;
     this.windowMs = windowMs;
     this.tokenMax = tokenMax;
     this.tokenWindowMs = tokenWindowMs;
     this.paceStart = paceStart;
+    this.dayMax = dayMax;
+    this.dayWindowMs = dayWindowMs;
     this.lastReservation = -Infinity;
     this.stamps = [];              // dispatch times inside the window
-    this.tokens = [];              // { t, n } token reservations inside the window
+    this.tokens = [];              // { t, n } token reservations inside the tpm window
+    this.dayTokens = [];           // the same { t, n } entries, inside the (longer) day window
     this.queue = []; // Queued estimates, not usage reservations.
     this.blockedUntil = 0;         // set by an upstream 429
     this.queueTimer = null;
@@ -794,11 +862,21 @@ class ModelLimiter {
       const tc = now - this.tokenWindowMs;
       while (this.tokens.length && this.tokens[0].t <= tc) this.tokens.shift();
     }
+    if (this.dayMax > 0) {
+      const dc = now - this.dayWindowMs;
+      while (this.dayTokens.length && this.dayTokens[0].t <= dc) this.dayTokens.shift();
+    }
   }
 
   tokenSum() {
     let n = 0;
     for (const e of this.tokens) n += e.n;
+    return n;
+  }
+
+  daySum() {
+    let n = 0;
+    for (const e of this.dayTokens) n += e.n;
     return n;
   }
 
@@ -818,6 +896,18 @@ class ModelLimiter {
         this.lastReservation + this.tokenWindowMs * est / this.tokenMax, this.tokens, this.tokenWindowMs, "tpm");
       if (tpm.ms > wait.ms) wait = tpm;
     }
+    if (this.dayMax > 0 && estTokens > 0) {
+      const est = Math.min(estTokens, this.dayMax);
+      // No pacing cushion for the day budget (softCap === cap): once the
+      // request fits under the hard cap it is admitted immediately; pacing
+      // only smooths the much tighter per-minute windows above. Follows the
+      // same "queue, don't reject" philosophy: once the budget frees up
+      // (oldest reservation ages out of the rolling day window) the request
+      // is admitted, it is never turned into a hard failure here.
+      const tpd = rollingWait(now, this.daySum() + est, this.dayMax, this.dayMax,
+        now, this.dayTokens, this.dayWindowMs, "tpd");
+      if (tpd.ms > wait.ms) wait = tpd;
+    }
     return wait;
   }
 
@@ -830,9 +920,14 @@ class ModelLimiter {
       this.total++;
     }
     let entry = null;
-    if (this.tokenMax > 0 && estTokens > 0) {
-      entry = { t: now, n: Math.min(estTokens, this.tokenMax) };
-      this.tokens.push(entry);
+    if ((this.tokenMax > 0 || this.dayMax > 0) && estTokens > 0) {
+      const cap = this.tokenMax > 0 ? this.tokenMax : this.dayMax;
+      entry = { t: now, n: Math.min(estTokens, cap) };
+      // The same entry object is shared between the tpm and day arrays (when
+      // both are configured) so reconcile() below updates both windows from
+      // one write once the real token count is known.
+      if (this.tokenMax > 0) this.tokens.push(entry);
+      if (this.dayMax > 0) this.dayTokens.push(entry);
     }
     return entry;
   }
@@ -871,6 +966,9 @@ class ModelLimiter {
       tokenMax: this.tokenMax,
       tokenWindowMs: this.tokenWindowMs,
       tokensUsed: this.tokenSum(),
+      dayMax: this.dayMax,
+      dayWindowMs: this.dayWindowMs,
+      dayTokensUsed: this.daySum(),
       blockedMs: Math.max(0, this.blockedUntil - now),
       wait: this.activeWait?.until > now ? { reason: this.activeWait.reason, remainingMs: this.activeWait.until - now, releaseAmount: this.activeWait.releaseAmount } : null,
       total: this.total,
@@ -884,8 +982,243 @@ class ModelLimiter {
 const limiters = (globalThis.__prismLimiters ||= new Map());
 const globalLimiters = (globalThis.__prismGlobalLimiters ||= new Map());
 
-function limiterFor(model, slot = 0) {
+// ---- gateway runtime (options.gateways) -------------------------------------
+// When `options.gateways` is absent/empty, the plugin runs a single implicit
+// primary gateway (`id: "prism"`) wired straight into the existing top-level
+// globals (`usage`, `keyPool`, `globalLimiters`, `limiters`, `sessionKeyPins`,
+// `sessionActivity`, `sessionRetries`, `recentErrors`, `PROXY_STATE`).
+// When `options.gateways` is configured, gateway[0] is the primary gateway
+// (handling both `/v1/...` and `/gw/<id>/v1/...`), and each additional entry
+// gets its own isolated runtime (upstream URL, key pool, usage files, rate
+// limits including RPM/TPM/tokensPerDay, sessions, and optional AutoRouter)
+// mounted at `/gw/<id>/...` and selectable via `?gateway=<id>` or RPC
+// `{ gateway: "<id>" }`.
+const gatewayState = (globalThis.__prismGatewayState ||= {
+  gateways: [],
+  runtimes: new Map(),
+  primaryId: "prism",
+  autoRouter: null,
+  autoRouterAlias: null,
+  autoRouterFingerprint: null,
+});
+
+function gatewaySafeFileId(id) {
+  return String(id || "prism").replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function buildAutoRouter(autoCfg, prev) {
+  if (!autoCfg) return { router: null, alias: null, fingerprint: null };
+  const fingerprint = JSON.stringify(autoCfg);
+  if (prev && prev.autoRouter && prev.autoRouterFingerprint === fingerprint) {
+    return { router: prev.autoRouter, alias: prev.autoRouterAlias, fingerprint };
+  }
+  const router = new AutoRouter(autoCfg.candidates, {
+    failureThreshold: autoCfg.failureThreshold,
+    cooldownMs: autoCfg.cooldownMs,
+    maxCooldownMs: autoCfg.maxCooldownMs,
+  });
+  return { router, alias: autoCfg.id, fingerprint };
+}
+
+function makeImplicitPrimaryRuntime() {
+  return {
+    id: "prism",
+    label: "Prism usage",
+    isPrimary: true,
+    upstream: UPSTREAM,
+    upstreamPath: UPSTREAM_PATH,
+    rootPath: ROOT_PATH,
+    keysFile: KEYS_FILE,
+    inlineKeys: null,
+    usageFile: USAGE_FILE,
+    usageLog: USAGE_LOG,
+    usage,
+    keyPool,
+    sessionKeyPins,
+    sessionActivity,
+    sessionRetries,
+    recentErrors,
+    proxyState: PROXY_STATE,
+    globalLimiters,
+    limiters,
+    limits: null, // read live from GLOBAL_LIMIT / GLOBAL_TOKEN_LIMIT / GLOBAL_DAY_LIMIT
+    autoRouter: null,
+    autoRouterAlias: null,
+    autoRouterFingerprint: null,
+    authState,
+    keysLoaded: false,
+  };
+}
+
+function makeGatewayRuntime(cfg, isPrimary, existing) {
+  const upstreamUrl = new URL(cfg.upstream);
+  const upstreamPath = upstreamUrl.pathname.replace(/\/$/, "");
+  const rootPath = upstreamPath.replace(/\/doway\/v1$/, "/v1");
+  const safeId = gatewaySafeFileId(cfg.id);
+  const keysFile = cfg.keysFile
+    ? (path.isAbsolute(cfg.keysFile) ? cfg.keysFile : path.join(HOME_DIR, cfg.keysFile))
+    : (isPrimary ? KEYS_FILE : path.join(HOME_DIR, `keys.${safeId}.json`));
+  const auto = buildAutoRouter(cfg.models?.auto, existing);
+
+  if (isPrimary) {
+    const rt = existing && existing.isPrimary ? existing : makeImplicitPrimaryRuntime();
+    rt.id = cfg.id;
+    rt.label = cfg.label;
+    rt.upstream = upstreamUrl;
+    rt.upstreamPath = upstreamPath;
+    rt.rootPath = rootPath;
+    rt.keysFile = keysFile;
+    rt.inlineKeys = cfg.keys;
+    rt.limits = cfg.limits;
+    rt.autoRouter = auto.router;
+    rt.autoRouterAlias = auto.alias;
+    rt.autoRouterFingerprint = auto.fingerprint;
+    return rt;
+  }
+
+  const rt = existing || {
+    id: cfg.id,
+    label: cfg.label,
+    isPrimary: false,
+    usageFile: path.join(HOME_DIR, `.prism-usage.${safeId}.json`),
+    usageLog: path.join(HOME_DIR, `.prism-usage.${safeId}.jsonl`),
+    usage: { since: Date.now(), records: [], lifetime: {}, loaded: false },
+    keyPool: [],
+    sessionKeyPins: new Map(),
+    sessionActivity: new Map(),
+    sessionRetries: new Map(),
+    recentErrors: [],
+    proxyState: { active: 0, queued: 0, started: Date.now(), requests: 0, retries: 0, retries5xx: 0 },
+    globalLimiters: new Map(),
+    limiters: new Map(),
+    authState: { lastAuthHeader: null },
+    keysLoaded: false,
+  };
+  rt.label = cfg.label;
+  rt.upstream = upstreamUrl;
+  rt.upstreamPath = upstreamPath;
+  rt.rootPath = rootPath;
+  rt.keysFile = keysFile;
+  rt.inlineKeys = cfg.keys;
+  rt.limits = cfg.limits;
+  rt.autoRouter = auto.router;
+  rt.autoRouterAlias = auto.alias;
+  rt.autoRouterFingerprint = auto.fingerprint;
+  return rt;
+}
+
+function primaryGateway() {
+  if (gatewayState.runtimes.size === 0) {
+    const def = makeImplicitPrimaryRuntime();
+    gatewayState.runtimes.set(def.id, def);
+    gatewayState.primaryId = def.id;
+  }
+  return gatewayState.runtimes.get(gatewayState.primaryId) || [...gatewayState.runtimes.values()][0];
+}
+
+function resolveGateway(id) {
+  if (!id || typeof id !== "string") return primaryGateway();
+  return gatewayState.runtimes.get(id) || null;
+}
+
+function gatewaySummaries() {
+  // Always ensure at least the implicit primary gateway is initialized.
+  primaryGateway();
+  return [...gatewayState.runtimes.values()].map((rt) => ({
+    id: rt.id,
+    label: rt.label,
+    primary: rt.isPrimary,
+    upstream: rt.upstream.href,
+    routePrefix: rt.isPrimary ? "/v1" : `/gw/${rt.id}/v1`,
+    limits: rt.isPrimary
+      ? {
+          rpm: GLOBAL_LIMIT ? GLOBAL_LIMIT.max : 0,
+          tpm: GLOBAL_TOKEN_LIMIT ? GLOBAL_TOKEN_LIMIT.max : 0,
+          tokensPerDay: GLOBAL_DAY_LIMIT ? GLOBAL_DAY_LIMIT.max : 0,
+        }
+      : {
+          rpm: rt.limits?.rpm || 0,
+          tpm: rt.limits?.tpm || 0,
+          tokensPerDay: rt.limits?.tokensPerDay || 0,
+        },
+    autoRouter: rt.autoRouter ? { id: rt.autoRouterAlias, ...rt.autoRouter.describe() } : null,
+  }));
+}
+
+function setupGateways(options) {
+  // The in-process hotReload() path intentionally calls setup({}) with no
+  // options at all. Remember the last real `options.gateways` value on
+  // globalThis so a hot reload never wipes configured gateways or resets
+  // accumulated auto-router cooldowns. Also allow `PRISM_PROXY_GATEWAYS`
+  // (JSON array) for standalone daemon mode (`node index.js`).
+  let envGateways;
+  if (process.env.PRISM_PROXY_GATEWAYS) {
+    try { envGateways = JSON.parse(process.env.PRISM_PROXY_GATEWAYS); }
+    catch (e) { log(`ignoring invalid PRISM_PROXY_GATEWAYS JSON: ${e?.message || e}`); }
+  }
+  const raw = options?.gateways !== undefined
+    ? options.gateways
+    : (globalThis.__prismGatewayRawOptions !== undefined ? globalThis.__prismGatewayRawOptions : envGateways);
+  if (options?.gateways !== undefined) globalThis.__prismGatewayRawOptions = options.gateways;
+  let gateways = [];
+  try {
+    gateways = normalizeGatewayList(raw);
+  } catch (e) {
+    log(`ignoring invalid "gateways" option: ${e?.message || e}`);
+    gateways = [];
+  }
+  gatewayState.gateways = gateways;
+  if (gateways.length === 0) {
+    const def = makeImplicitPrimaryRuntime();
+    gatewayState.runtimes.clear();
+    gatewayState.runtimes.set(def.id, def);
+    gatewayState.primaryId = def.id;
+    gatewayState.autoRouter = null;
+    gatewayState.autoRouterAlias = null;
+    gatewayState.autoRouterFingerprint = null;
+    return;
+  }
+
+  const nextRuntimes = new Map();
+  gateways.forEach((cfg, idx) => {
+    const isPrimary = idx === 0;
+    const prev = gatewayState.runtimes.get(cfg.id);
+    const rt = makeGatewayRuntime(cfg, isPrimary, prev);
+    nextRuntimes.set(cfg.id, rt);
+    if (isPrimary) {
+      applyPrimaryGatewayLimits(cfg);
+      // Clear already-instantiated primary global limiters only if the limit
+      // caps actually changed from what was previously applied.
+      const limSig = JSON.stringify(cfg.limits);
+      if (gatewayState.primaryLimitSig && gatewayState.primaryLimitSig !== limSig) {
+        globalLimiters.clear();
+      }
+      gatewayState.primaryLimitSig = limSig;
+      gatewayState.primaryId = cfg.id;
+      gatewayState.autoRouter = rt.autoRouter;
+      gatewayState.autoRouterAlias = rt.autoRouterAlias;
+      gatewayState.autoRouterFingerprint = rt.autoRouterFingerprint;
+    } else if (prev && JSON.stringify(prev.limits) !== JSON.stringify(cfg.limits)) {
+      rt.globalLimiters.clear();
+    }
+    if (rt.autoRouter) {
+      log(`gateway "${cfg.id}": auto-router active, alias "${rt.autoRouterAlias}" -> ` +
+        rt.autoRouter.order.map((c) => `${c.model}(w${c.weight})`).join(" > "));
+    }
+  });
+  gatewayState.runtimes = nextRuntimes;
+  // Load usage & keys for any newly added non-primary gateway right away.
+  for (const rt of gatewayState.runtimes.values()) {
+    if (!rt.isPrimary) {
+      loadUsage(rt);
+      loadKeys(rt);
+    }
+  }
+}
+
+function limiterFor(model, slot = 0, gw = null) {
   if (!model) return null;
+  if (gw && !gw.isPrimary) return null; // per-model env limits only apply to the primary gateway
   // Each key has its own per-model windows, so the limiter is keyed by both.
   const mapKey = slot ? `${slot}|${model}` : model;
   let lim = limiters.get(mapKey);
@@ -906,26 +1239,41 @@ function limiterFor(model, slot = 0) {
   return lim;
 }
 
-function globalLimiterFor(slot = 0, forSession = false) {
+function globalLimiterFor(slot = 0, forSession = false, gw = null) {
+  const isSecondary = gw && !gw.isPrimary;
+  const map = isSecondary ? gw.globalLimiters : globalLimiters;
   const mapKey = slot ? `global|${slot}` : "global";
-  let lim = globalLimiters.get(mapKey);
+  let lim = map.get(mapKey);
   if (lim) return lim;
-  if (!GLOBAL_LIMIT && !GLOBAL_TOKEN_LIMIT && !forSession) return null;
+  const rpm = isSecondary
+    ? (gw.limits?.rpm > 0 ? { max: gw.limits.rpm, windowMs: 60000 } : null)
+    : GLOBAL_LIMIT;
+  const tpm = isSecondary
+    ? (gw.limits?.tpm > 0 ? { max: gw.limits.tpm, windowMs: 60000 } : null)
+    : GLOBAL_TOKEN_LIMIT;
+  const day = isSecondary
+    ? (gw.limits?.tokensPerDay > 0 ? { max: gw.limits.tokensPerDay, windowMs: gw.limits.dayWindowMs || 24 * 60 * 60 * 1000 } : null)
+    : GLOBAL_DAY_LIMIT;
+  if (!rpm && !tpm && !day && !forSession) return null;
   lim = new ModelLimiter(
     "global",
-    GLOBAL_LIMIT ? GLOBAL_LIMIT.max : 0,
-    GLOBAL_LIMIT ? GLOBAL_LIMIT.windowMs : 60000,
-    GLOBAL_TOKEN_LIMIT ? GLOBAL_TOKEN_LIMIT.max : 0,
-    GLOBAL_TOKEN_LIMIT ? GLOBAL_TOKEN_LIMIT.windowMs : 60000,
+    rpm ? rpm.max : 0,
+    rpm ? rpm.windowMs : 60000,
+    tpm ? tpm.max : 0,
+    tpm ? tpm.windowMs : 60000,
     GLOBAL_PACE_START,
+    day ? day.max : 0,
+    day ? day.windowMs : 24 * 60 * 60 * 1000,
   );
-  globalLimiters.set(mapKey, lim);
-  log(`global limiter ${mapKey} created (${lim.max}/${lim.windowMs / 1000}s, ${lim.tokenMax} tokens/${lim.tokenWindowMs / 1000}s)`);
+  map.set(mapKey, lim);
+  const prefix = isSecondary ? `gateway "${gw.id}" ` : "";
+  log(`${prefix}global limiter ${mapKey} created (${lim.max}/${lim.windowMs / 1000}s, ${lim.tokenMax} tokens/${lim.tokenWindowMs / 1000}s` +
+    `${lim.dayMax ? `, ${lim.dayMax} tokens/${Math.round(lim.dayWindowMs / 3600000)}h` : ""})`);
   return lim;
 }
 
-function hasLimiter(model, slot = 0) {
-  return !!(globalLimiterFor(slot) || limiterFor(model, slot));
+function hasLimiter(model, slot = 0, gw = null) {
+  return !!(globalLimiterFor(slot, false, gw) || limiterFor(model, slot, gw));
 }
 
 function admissionWait(lim, ticket, now, peers = []) {
@@ -942,7 +1290,11 @@ function admissionWait(lim, ticket, now, peers = []) {
 }
 
 function afterReservation(lim, first, now) {
-  const shadow = Object.assign(Object.create(ModelLimiter.prototype), lim, { stamps: lim.stamps.slice(), tokens: lim.tokens.slice() });
+  const shadow = Object.assign(Object.create(ModelLimiter.prototype), lim, {
+    stamps: lim.stamps.slice(),
+    tokens: lim.tokens.slice(),
+    dayTokens: lim.dayTokens.slice(),
+  });
   shadow.reserve(now, first.estimate, first.budget);
   return shadow;
 }
@@ -951,9 +1303,12 @@ const holds = (globalThis.__prismHolds ||= new Map());
 let focus = { session: null, until: 0 };
 const belongsTo = (t, id) => t.session === id || t.ancestors.includes(id);
 function refreshHolds(now) {
+  const allGlobal = [];
+  for (const rt of gatewayState.runtimes.values()) allGlobal.push(...rt.globalLimiters.values());
+  if (allGlobal.length === 0) allGlobal.push(...globalLimiters.values());
   for (const [id, hold] of holds) {
     if (now >= hold.until || (hold.quietSince != null && now - hold.quietSince >= 5000)) { holds.delete(id); continue; }
-    const competing = [...globalLimiters.values()].some(l => (l === hold.limiter || l.queue.some(t => belongsTo(t,id))) &&
+    const competing = allGlobal.some(l => (l === hold.limiter || l.queue.some(t => belongsTo(t,id))) &&
       l.queue.some(t => !belongsTo(t,id) && ![...holds.keys()].some(other => belongsTo(t,other))));
     if (competing) hold.quietSince = null;
     else if (hold.quietSince == null) hold.quietSince = now;
@@ -1050,9 +1405,9 @@ function acquireLimiter(lim, label, estTokens = 0, maxWaitMs = 0, signal, sessio
 
 // Check and reserve both windows in one queue decision; a paused or model-
 // blocked request must not consume the key-wide slot before it can dispatch.
-function acquire(model, estTokens = 0, maxWaitMs = 0, slot = 0, signal, sessionBudget = 0, session, policy) {
-  const global = globalLimiterFor(slot, !!session);
-  const modelLim = limiterFor(model, slot);
+function acquire(model, estTokens = 0, maxWaitMs = 0, slot = 0, signal, sessionBudget = 0, session, policy, gw = null) {
+  const global = globalLimiterFor(slot, !!session, gw);
+  const modelLim = limiterFor(model, slot, gw);
   if (!global && !modelLim) return Promise.resolve(null);
   return (async () => {
     const globalRes = await acquireLimiter(global, "global", estTokens, maxWaitMs, signal, sessionBudget, session, policy, modelLim);
@@ -1177,14 +1532,28 @@ const SESSION_PIN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 // restart does not make every live session look dead.
 const sessionActivity = (globalThis.__prismSessionActivity ||= new Map());
 
-function touchSession(sid, model) {
-  const a = sessionActivity.get(sid) || { last: 0, active: 0, requests: 0, model: null, spilledFrom: null };
+function keyStoreFor(gw) {
+  const target = normalizeGatewayArg(gw);
+  return {
+    gw: target,
+    pool: target.keyPool,
+    pins: target.sessionKeyPins,
+    activity: target.sessionActivity,
+    file: target.keysFile,
+    inlineKeys: target.inlineKeys,
+    isPrimary: target.isPrimary,
+  };
+}
+
+function touchSession(sid, model, gw = null) {
+  const { activity } = keyStoreFor(gw);
+  const a = activity.get(sid) || { last: 0, active: 0, requests: 0, model: null, spilledFrom: null };
   a.last = Date.now();
   a.requests++;
   if (model) a.model = model;
   a.spilledFrom = null; // a spill only lasts for the request that made it
-  sessionActivity.set(sid, a);
-  saveKeysSoon();
+  activity.set(sid, a);
+  saveKeysSoon(gw);
   return a;
 }
 
@@ -1199,29 +1568,33 @@ function noteSessionSlot(a, model, reservation) {
   a.slots.push({ t: now, model, entry: reservation ? reservation.entry : null });
 }
 
-let keysSaveTimer = null;
-function saveKeysSoon() {
-  if (keysSaveTimer) return;
-  keysSaveTimer = setTimeout(() => { keysSaveTimer = null; saveKeys(); }, 30000);
-  try { keysSaveTimer.unref?.(); } catch {}
+const keysSaveTimers = new Map();
+function saveKeysSoon(gw = null) {
+  const target = gw || primaryGateway();
+  if (keysSaveTimers.has(target.id)) return;
+  const t = setTimeout(() => { keysSaveTimers.delete(target.id); saveKeys(target); }, 30000);
+  keysSaveTimers.set(target.id, t);
+  try { t.unref?.(); } catch {}
 }
 
 // After key `removed` (1-based) is deleted, later keys shift down one slot. Pins
 // follow their key rather than their number, so a session never silently moves
 // onto a different credential; sessions that were on the removed key are
 // reassigned on their next request.
-function remapPinsAfterRemoval(removed) {
-  for (const [sid, slot] of [...sessionKeyPins]) {
-    if (slot === removed) sessionKeyPins.delete(sid);
-    else if (slot > removed) sessionKeyPins.set(sid, slot - 1);
+function remapPinsAfterRemoval(removed, gw = null) {
+  const { pins } = keyStoreFor(gw);
+  for (const [sid, slot] of [...pins]) {
+    if (slot === removed) pins.delete(sid);
+    else if (slot > removed) pins.set(sid, slot - 1);
   }
 }
 
-function loadKeys() {
+function loadKeys(gw = null) {
+  const { gw: target, pool, pins, activity, file, inlineKeys, isPrimary } = keyStoreFor(gw);
   let fromFile = [];
   let migrate = false;
-  let source = KEYS_FILE;
-  if (!fs.existsSync(KEYS_FILE) && fs.existsSync(LEGACY_KEYS_FILE)) {
+  let source = file;
+  if (isPrimary && file === KEYS_FILE && !fs.existsSync(KEYS_FILE) && fs.existsSync(LEGACY_KEYS_FILE)) {
     source = LEGACY_KEYS_FILE;
     migrate = true;
   }
@@ -1230,52 +1603,55 @@ function loadKeys() {
     if (Array.isArray(j.keys)) fromFile = j.keys;
     if (j && typeof j.pins === "object" && j.pins) {
       for (const [sid, slot] of Object.entries(j.pins)) {
-        if (typeof sid === "string" && Number.isInteger(slot)) sessionKeyPins.set(sid, slot);
+        if (typeof sid === "string" && Number.isInteger(slot)) pins.set(sid, slot);
       }
     }
     if (j && typeof j.seen === "object" && j.seen) {
       for (const [sid, ts] of Object.entries(j.seen)) {
-        if (Number.isFinite(ts)) sessionActivity.set(sid, { last: ts, active: 0, requests: 0, model: null });
+        if (Number.isFinite(ts)) activity.set(sid, { last: ts, active: 0, requests: 0, model: null });
       }
     }
   } catch {}
   {
     const now = Date.now();
-    for (const sid of [...sessionKeyPins.keys()]) {
-      const a = sessionActivity.get(sid);
+    for (const sid of [...pins.keys()]) {
+      const a = activity.get(sid);
       if (!a) {
         // pinned by an older file with no timestamp: keep it, but not as live
-        sessionActivity.set(sid, { last: now - SESSION_LIVE_MS - 1, active: 0, requests: 0, model: null });
+        activity.set(sid, { last: now - SESSION_LIVE_MS - 1, active: 0, requests: 0, model: null });
       } else if (now - a.last > SESSION_PIN_TTL_MS) {
-        sessionKeyPins.delete(sid);
-        sessionActivity.delete(sid);
+        pins.delete(sid);
+        activity.delete(sid);
       }
     }
   }
-  const fromEnv = String(process.env.PRISM_PROXY_KEYS || "").split(",");
-  replaceArray(keyPool, [...new Set([...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS));
+  const fromEnv = isPrimary ? String(process.env.PRISM_PROXY_KEYS || "").split(",") : [];
+  const fromConfig = Array.isArray(inlineKeys) ? inlineKeys : [];
+  replaceArray(pool, [...new Set([...fromConfig, ...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS));
+  target.keysLoaded = true;
 
   if (migrate) {
-    saveKeys();
+    saveKeys(target);
     if (fs.existsSync(KEYS_FILE)) {
       try { fs.unlinkSync(LEGACY_KEYS_FILE); } catch {}
-      log(`moved ${path.basename(LEGACY_KEYS_FILE)} -> ${path.basename(KEYS_FILE)} (${keyPool.length} key(s) kept)`);
+      log(`moved ${path.basename(LEGACY_KEYS_FILE)} -> ${path.basename(KEYS_FILE)} (${pool.length} key(s) kept)`);
     }
   }
 }
 
-function saveKeys() {
+function saveKeys(gw = null) {
   if (retired) return;
+  const { pool, pins: pinMap, activity, file } = keyStoreFor(gw);
   try {
     const pins = {};
     const seen = {};
-    for (const [sid, slot] of sessionKeyPins) {
+    for (const [sid, slot] of pinMap) {
       pins[sid] = slot;
-      const a = sessionActivity.get(sid);
+      const a = activity.get(sid);
       if (a && a.last) seen[sid] = a.last;
     }
-    fs.writeFileSync(KEYS_FILE, JSON.stringify({ keys: keyPool, pins, seen }, null, 2) + "\n", "utf8");
-    try { fs.chmodSync(KEYS_FILE, 0o600); } catch {}
+    fs.writeFileSync(file, JSON.stringify({ keys: pool, pins, seen }, null, 2) + "\n", "utf8");
+    try { fs.chmodSync(file, 0o600); } catch {}
   } catch (e) {
     log(`could not save keys: ${e?.message || e}`);
   }
@@ -1288,62 +1664,66 @@ function maskKey(k) {
 
 // Which key slot a session uses: an explicit pin, or the least-pinned slot,
 // which is then remembered so the session stays on it for good.
-function keySlotForSession(sessionId) {
-  if (keyPool.length === 0) return 0;
+function keySlotForSession(sessionId, gw = null) {
+  const { gw: target, pool, pins, activity } = keyStoreFor(gw);
+  if (pool.length === 0) return 0;
   if (!sessionId) return 1;
 
-  const pinned = sessionKeyPins.get(sessionId);
-  if (Number.isInteger(pinned) && pinned >= 1 && pinned <= keyPool.length) return pinned;
+  const pinned = pins.get(sessionId);
+  if (Number.isInteger(pinned) && pinned >= 1 && pinned <= pool.length) return pinned;
 
   // Only live sessions count: one that stopped hours ago is not load.
-  const counts = liveSessionCounts();
+  const counts = liveSessionCounts(target);
   const slot = counts.indexOf(Math.min(...counts)) + 1;
-  sessionKeyPins.set(sessionId, slot);
+  pins.set(sessionId, slot);
   // Clear the slot history: the old slots were on a different key's limiter, so
   // they do not count toward the new key's windows.
-  const a = sessionActivity.get(sessionId);
+  const a = activity.get(sessionId);
   if (a) a.slots = [];
-  saveKeys();
+  saveKeys(target);
   return slot;
 }
 
-function liveSessionCounts() {
-  const counts = new Array(keyPool.length).fill(0);
+function liveSessionCounts(gw = null) {
+  const { pool, pins, activity } = keyStoreFor(gw);
+  const counts = new Array(pool.length).fill(0);
   const now = Date.now();
-  for (const [sid, slot] of sessionKeyPins) {
-    const a = sessionActivity.get(sid);
+  for (const [sid, slot] of pins) {
+    const a = activity.get(sid);
     if (!a || now - a.last > SESSION_LIVE_MS) continue;
-    if (Number.isInteger(slot) && slot >= 1 && slot <= keyPool.length) counts[slot - 1]++;
+    if (Number.isInteger(slot) && slot >= 1 && slot <= pool.length) counts[slot - 1]++;
   }
   return counts;
 }
 
-function pickKey(sessionId) {
-  const slot = keySlotForSession(sessionId);
-  if (slot >= 1 && slot <= keyPool.length) return keyPool[slot - 1];
-  return keyPool[0] || null;
+function pickKey(sessionId, gw = null) {
+  const { gw: target, pool } = keyStoreFor(gw);
+  const slot = keySlotForSession(sessionId, target);
+  if (slot >= 1 && slot <= pool.length) return pool[slot - 1];
+  return pool[0] || null;
 }
 
-function keysReport() {
+function keysReport(gw = null) {
+  const { gw: target, pool, pins: pinMap, activity, file } = keyStoreFor(gw);
   const now = Date.now();
   refreshHolds(now);
   const pins = {};
-  for (const [sid, slot] of sessionKeyPins) pins[sid] = slot;
-  const live = liveSessionCounts();
+  for (const [sid, slot] of pinMap) pins[sid] = slot;
+  const live = liveSessionCounts(target);
 
   // Sessions seen recently, with the key each one is glued to. Active ones
   // (a request in flight) first, then most recently used.
   const sessions = [];
-  for (const [id, a] of sessionActivity) {
+  for (const [id, a] of activity) {
     if (now - a.last > SESSION_LIVE_MS) continue;
-    const slot = sessionKeyPins.get(id) || 0;
+    const slot = pinMap.get(id) || 0;
     // How much of the key's request cap on this model the session itself used in
     // the current window, next to what every session on that key used together.
     let limit = null;
-    const lim = globalLimiterFor(slot) || (a.model ? limiterFor(a.model, slot) : null);
+    const lim = globalLimiterFor(slot, false, target) || (a.model ? limiterFor(a.model, slot, target) : null);
     const queued = lim?.queue.filter(ticket => ticket.session === id) || [];
     const heldBy = [id, ...(a.ancestors || [])].find(parent => holds.has(parent));
-    if (lim && (lim.max > 0 || lim.tokenMax > 0)) {
+    if (lim && (lim.max > 0 || lim.tokenMax > 0 || lim.dayMax > 0)) {
       const snap = lim.snapshot(now);
       // A session can run on different models. Each slot records the model it was
       // for, so count only the slots on this model, in its window.
@@ -1354,6 +1734,7 @@ function keysReport() {
       limit = {
         used: Math.min(mine.length, snap.max), max: snap.max, keyUsed: snap.used, windowMs: snap.windowMs,
         tokens: myTokens, tokenMax: snap.tokenMax, keyTokens: snap.tokensUsed, tokenWindowMs: snap.tokenWindowMs,
+        dayMax: snap.dayMax, keyDayTokens: snap.dayTokensUsed, dayWindowMs: snap.dayWindowMs,
       };
     }
     sessions.push({
@@ -1378,11 +1759,12 @@ function keysReport() {
   sessions.sort((x, y) => (y.active > 0) - (x.active > 0) || x.idleMs - y.idleMs);
 
   return {
-    keys: keyPool.map((k, i) => ({ index: i + 1, hint: maskKey(k), sessions: live[i] || 0 })),
+    gateway: target.id,
+    keys: pool.map((k, i) => ({ index: i + 1, hint: maskKey(k), sessions: live[i] || 0 })),
     pins,
     sessions,
     max: MAX_KEYS,
-    file: KEYS_FILE,
+    file,
   };
 }
 
@@ -1402,23 +1784,24 @@ const PING_MAX_WAIT_MS = Math.min(Number(process.env.PRISM_PROXY_PING_WAIT_MS) |
 // since reassigning a destructured primitive wouldn't write back through.
 const authState = (globalThis.__prismAuthState ||= { lastAuthHeader: null }); // most recent gateway credential seen on a real request
 
-async function pingModel(model, auth, pingSlot = 0) {
+async function pingModel(model, auth, pingSlot = 0, gw = null) {
+  const target = gw || primaryGateway();
   const started = Date.now();
-  const endpoint = ROOT_MODELS.get(model) ?? "/chat/completions";
+  const endpoint = target.isPrimary ? (ROOT_MODELS.get(model) ?? "/chat/completions") : "/chat/completions";
   if (endpoint === "/images/generations") return { model, ok: false, skipped: true, ms: 0, error: "Image model; no chat ping" };
   // Include the reply budget so the token reservation cannot push a window over
   // its cap: the limiter sees prompt + max_tokens up front.
   const estTokens = Math.ceil((PING_PROMPT.length + 64) / 4) + 60;
   // A ping is not a session. Run it on the key with the fewest live sessions
   // so it does not compete with real traffic on a busy key.
-  const slot = pingSlot || (keyPool.length ? 1 : 0);
-  const lim = globalLimiterFor(slot) || limiterFor(model, slot);
+  const slot = pingSlot || (target.keyPool.length ? 1 : 0);
+  const lim = globalLimiterFor(slot, false, target) || limiterFor(model, slot, target);
   let reservation = null;
   let queueMs = 0;
 
   if (lim) {
-    PROXY_STATE.queued++;
-    try { reservation = await acquire(model, estTokens, PING_MAX_WAIT_MS, slot); } finally { PROXY_STATE.queued--; }
+    target.proxyState.queued++;
+    try { reservation = await acquire(model, estTokens, PING_MAX_WAIT_MS, slot, undefined, 0, undefined, undefined, target); } finally { target.proxyState.queued--; }
     queueMs = Date.now() - started;
     if (reservation && reservation.spill) {
       const waitMs = lim.waitDecision(Date.now(), estTokens).ms;
@@ -1430,7 +1813,7 @@ async function pingModel(model, auth, pingSlot = 0) {
     const payload = { model, stream: false, max_tokens: 60, messages: [{ role: "user", content: PING_PROMPT }] };
     const headers = { "content-type": "application/json", ...(auth ? { authorization: auth } : {}) };
     if (endpoint === "/messages") headers["anthropic-version"] = "2023-06-01";
-    const res = await postJson(endpoint, headers, payload, Math.max(1000, PING_TIMEOUT_MS - queueMs));
+    const res = await postJson(endpoint, headers, payload, Math.max(1000, PING_TIMEOUT_MS - queueMs), target);
     const ms = Date.now() - started;
     if (res.status >= 400) {
       return { model, ok: false, queueMs, ms, error: `HTTP ${res.status}: ${res.text.replace(/\s+/g, " ").slice(0, 140)}` };
@@ -1439,7 +1822,7 @@ async function pingModel(model, auth, pingSlot = 0) {
     const messages = endpoint === "/messages";
     const text = messages ? (j.content || []).filter((part) => part.type === "text").map((part) => part.text).join("").trim()
       : (j?.choices?.[0]?.message?.content || "").trim();
-    const tokens = recordUsage(model, { status: res.status, tail: res.text, usage: messages ? nativeUsage(j.usage, true) : null }, ms - queueMs, slot);
+    const tokens = recordUsage(model, { status: res.status, tail: res.text, usage: messages ? nativeUsage(j.usage, true) : null }, ms - queueMs, slot, false, target);
     reconcileTokens(reservation, tokens ?? estTokens, tokens == null ? Buffer.byteLength(res.text) : 0);
     return { model, ok: true, queueMs, ms, text };
   } catch (e) {
@@ -1451,27 +1834,28 @@ async function pingModel(model, auth, pingSlot = 0) {
 // only delays its own row. All pings share the key with the least current
 // concurrent usage: fewest requests in flight on its sessions, then fewest live
 // sessions. A ping therefore never competes with an active turn on a busy key.
-async function pingModels(models, fallbackAuth) {
+async function pingModels(models, fallbackAuth, gw = null) {
+  const target = gw || primaryGateway();
   const now = Date.now();
-  const load = Array.from({ length: keyPool.length }, () => ({ active: 0, live: 0 }));
-  for (const [sid, slot] of sessionKeyPins) {
-    if (slot < 1 || slot > keyPool.length) continue;
-    const a = sessionActivity.get(sid);
+  const load = Array.from({ length: target.keyPool.length }, () => ({ active: 0, live: 0 }));
+  for (const [sid, slot] of target.sessionKeyPins) {
+    if (slot < 1 || slot > target.keyPool.length) continue;
+    const a = target.sessionActivity.get(sid);
     if (!a || now - a.last > SESSION_LIVE_MS) continue;
     load[slot - 1].live++;
     load[slot - 1].active += a.active || 0;
   }
   let slot = 0;
-  if (keyPool.length) {
+  if (target.keyPool.length) {
     slot = 1;
     for (let i = 1; i < load.length; i++) {
       if (load[i].active < load[slot - 1].active ||
           (load[i].active === load[slot - 1].active && load[i].live < load[slot - 1].live)) slot = i + 1;
     }
   }
-  const auth = slot ? `Bearer ${keyPool[slot - 1]}` : fallbackAuth;
-  log(`ping using key ${slot || "-"} (${load.map((l) => `${l.active} active/${l.live} live`).join(", ") || "no keys"})`);
-  return Promise.all(models.map((m) => pingModel(m, auth, slot)));
+  const auth = slot ? `Bearer ${target.keyPool[slot - 1]}` : fallbackAuth;
+  log(`ping [${target.id}] using key ${slot || "-"} (${load.map((l) => `${l.active} active/${l.live} live`).join(", ") || "no keys"})`);
+  return Promise.all(models.map((m) => pingModel(m, auth, slot, target)));
 }
 
 // ---- vision handoff --------------------------------------------------------
@@ -1749,30 +2133,35 @@ const PROXY_STATE = (globalThis.__prismProxyState ||= { active: 0, queued: 0, st
 // x-opencode-session-id header OpenCode sends with every request.
 const sessionRetries = (globalThis.__prismSessionRetries ||= new Map());
 const recentErrors = (globalThis.__prismRecentErrors ||= []);
-function recordHttpError(status, model, req) {
+function recordHttpError(status, model, req, gw = null) {
   if (!(status >= 400)) return;
-  recentErrors.unshift({ at: Date.now(), status, model, sessionID: req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || null });
-  if (recentErrors.length > 20) recentErrors.pop();
+  const target = gw || primaryGateway();
+  target.recentErrors.unshift({ at: Date.now(), status, model, sessionID: req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || null });
+  if (target.recentErrors.length > 20) target.recentErrors.pop();
 }
 
-function noteSessionRetry(sessionId, status, model) {
+function noteSessionRetry(sessionId, status, model, gw = null) {
   if (!sessionId) return;
-  const e = sessionRetries.get(sessionId) || { retries: 0, status: status, model: model, since: Date.now(), updated: Date.now() };
+  const target = gw || primaryGateway();
+  const e = target.sessionRetries.get(sessionId) || { retries: 0, status: status, model: model, since: Date.now(), updated: Date.now() };
   e.retries++;
   e.status = status;
   e.model = model;
   e.updated = Date.now();
-  sessionRetries.set(sessionId, e);
+  target.sessionRetries.set(sessionId, e);
 }
 
-function clearSessionRetry(sessionId) {
-  if (sessionId) sessionRetries.delete(sessionId);
+function clearSessionRetry(sessionId, gw = null) {
+  if (!sessionId) return;
+  const target = gw || primaryGateway();
+  target.sessionRetries.delete(sessionId);
 }
 
-function sessionRetryReport(now) {
+function sessionRetryReport(now, gw = null) {
+  const target = gw || primaryGateway();
   const out = {};
-  for (const [id, e] of sessionRetries) {
-    if (now - e.updated > 5 * 60 * 1000) { sessionRetries.delete(id); continue; }
+  for (const [id, e] of target.sessionRetries) {
+    if (now - e.updated > 5 * 60 * 1000) { target.sessionRetries.delete(id); continue; }
     out[id] = { retries: e.retries, status: e.status, model: e.model, ageMs: now - e.since };
   }
   return out;
@@ -1781,15 +2170,16 @@ function sessionRetryReport(now) {
 // Shared by GET /status and the RPC status method, so the Desktop panel sees
 // the same shape (live rate meters, overflow, recent errors, configured caps)
 // whichever transport reaches it over.
-function statusReport() {
+function statusReport(gw = null) {
+  const target = normalizeGatewayArg(gw);
   const now = Date.now();
   // Each key slot has its own windows. The account total is the per-key cap
   // times the number of keys: usage is summed across slots, the cap is not.
-  const accountKeys = Math.max(1, keyPool.length);
+  const accountKeys = Math.max(1, target.keyPool.length);
   const global = {};
-  for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
+  for (const [name, lim] of target.globalLimiters) global[name] = lim.snapshot(now);
   const models = {};
-  for (const lim of limiters.values()) {
+  for (const lim of target.limiters.values()) {
     const snap = lim.snapshot(now);
     const cur = models[lim.model];
     if (!cur) { models[lim.model] = { ...snap }; continue; }
@@ -1801,56 +2191,77 @@ function statusReport() {
     cur.shed += snap.shed;
     cur.blockedMs = Math.max(cur.blockedMs, snap.blockedMs);
   }
-  for (const [name, m] of Object.entries(models)) {
-    const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
-    const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
-    m.max = cfg ? cfg.max * accountKeys : 0;
-    m.tokenMax = tok ? tok.max * accountKeys : 0;
+  if (target.isPrimary) {
+    for (const [name, m] of Object.entries(models)) {
+      const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
+      const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
+      m.max = cfg ? cfg.max * accountKeys : 0;
+      m.tokenMax = tok ? tok.max * accountKeys : 0;
+    }
   }
+  const rpmCap = target.isPrimary
+    ? GLOBAL_LIMIT
+    : (target.limits?.rpm > 0 ? { max: target.limits.rpm, windowMs: 60000 } : null);
+  const tpmCap = target.isPrimary
+    ? GLOBAL_TOKEN_LIMIT
+    : (target.limits?.tpm > 0 ? { max: target.limits.tpm, windowMs: 60000 } : null);
+  const dayCap = target.isPrimary
+    ? GLOBAL_DAY_LIMIT
+    : (target.limits?.tokensPerDay > 0 ? { max: target.limits.tokensPerDay, windowMs: target.limits.dayWindowMs || 24 * 60 * 60 * 1000 } : null);
+  const state = target.proxyState;
   return {
     proxy: "prism-proxy",
+    gateway: target.id,
+    label: target.label,
     instance: INSTANCE_ID,
-    upstream: UPSTREAM.href,
-    uptimeMs: now - PROXY_STATE.started,
-    active: PROXY_STATE.active,
-    queued: PROXY_STATE.queued,
-    requests: PROXY_STATE.requests,
-    retries429: PROXY_STATE.retries,
+    upstream: target.upstream.href,
+    uptimeMs: now - state.started,
+    active: state.active,
+    queued: state.queued,
+    requests: state.requests,
+    retries429: state.retries,
     vision: {
-      enabled: VISION_ENABLED,
+      enabled: target.isPrimary && VISION_ENABLED,
       model: VISION_MODEL,
       targets: VISION_TARGETS,
       cachedCaptions: visionCache.size,
     },
-    overflow: {
-      rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
-      spills: Object.fromEntries(overflowStats),
-      // target -> spills in the last minute (count), how many are still running
-      // (inFlight) and which models they came from
-      active: overflowReport(now),
-    },
-    sessions: sessionRetryReport(now),
-    recentErrors,
-    retries5xx: PROXY_STATE.retries5xx || 0,
+    overflow: target.isPrimary
+      ? {
+          rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
+          spills: Object.fromEntries(overflowStats),
+          // target -> spills in the last minute (count), how many are still running
+          // (inFlight) and which models they came from
+          active: overflowReport(now),
+        }
+      : { rules: {}, spills: {}, active: {} },
+    sessions: sessionRetryReport(now, target),
+    recentErrors: target.recentErrors,
+    retries5xx: state.retries5xx || 0,
     compaction: {
-      enabled: COMPACTION_ENABLED,
+      enabled: target.isPrimary && COMPACTION_ENABLED,
       handoffModel: COMPACTION_MODEL,
       minPromptChars: COMPACTION_MIN_CHARS,
-      handoffs: PROXY_STATE.compactionHandoffs || 0,
+      handoffs: state.compactionHandoffs || 0,
     },
     keys: accountKeys,
     // Account totals: the per-key caps times the configured key count.
     globalLimits: {
       paceStartPercent: Math.round(GLOBAL_PACE_START * 10000) / 100,
-      requests: GLOBAL_LIMIT ? `${GLOBAL_LIMIT.max * accountKeys}/${GLOBAL_LIMIT.windowMs / 1000}s` : "off",
-      tokens: GLOBAL_TOKEN_LIMIT ? `${GLOBAL_TOKEN_LIMIT.max * accountKeys}/${GLOBAL_TOKEN_LIMIT.windowMs / 1000}s` : "off",
+      requests: rpmCap ? `${rpmCap.max * accountKeys}/${rpmCap.windowMs / 1000}s` : "off",
+      tokens: tpmCap ? `${tpmCap.max * accountKeys}/${tpmCap.windowMs / 1000}s` : "off",
+      tokensPerDay: dayCap ? `${dayCap.max * accountKeys}/${Math.round(dayCap.windowMs / 3600000)}h` : "off",
     },
     global,
-    limits: Object.fromEntries(
-      [...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
-    tokenLimits: Object.fromEntries(
-      [...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
+    limits: target.isPrimary
+      ? Object.fromEntries([...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`]))
+      : {},
+    tokenLimits: target.isPrimary
+      ? Object.fromEntries([...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`]))
+      : {},
     models,
+    autoRouter: target.autoRouter ? { id: target.autoRouterAlias, ...target.autoRouter.describe() } : null,
+    gateways: gatewaySummaries(),
     updated: now,
   };
 }
@@ -1887,19 +2298,22 @@ function upstreamTransportFailure(error, retryDisconnects) {
   };
 }
 
-function targetUrl(urlPath, model) {
+function targetUrl(urlPath, model, gw = null) {
   const suffix = urlPath.replace(/^\/v1(?=\/)/, "");
   if (typeof model === "string" && model.startsWith(KLY_PREFIX)) {
     return new URL(`/api/v1${suffix}`, KLY_ORIGIN);
   }
-  const base = ROOT_MODELS.has(model) ? ROOT_PATH : UPSTREAM_PATH;
-  return new URL(base + suffix, UPSTREAM);
+  const target = gw || primaryGateway();
+  const useRoot = target.isPrimary && ROOT_MODELS.has(model);
+  const base = useRoot ? target.rootPath : target.upstreamPath;
+  return new URL(base + suffix, target.upstream);
 }
 
-async function appendRootModels(raw, headers, search) {
+async function appendRootModels(raw, headers, search, gw = null) {
+  const target = gw || primaryGateway();
   try {
     const catalog = JSON.parse(raw);
-    const url = new URL(`${ROOT_PATH}/models${search}`, UPSTREAM);
+    const url = new URL(`${target.rootPath}/models${search}`, target.upstream);
     const response = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(5000) });
     if (!response.ok) { await response.body?.cancel(); return raw; }
     const root = await response.json();
@@ -1922,10 +2336,10 @@ async function appendRootModels(raw, headers, search) {
   } catch { return raw; }
 }
 
-function postJson(urlPath, headers, payload, timeoutMs = 180000) {
+function postJson(urlPath, headers, payload, timeoutMs = 180000, gw = null) {
   return new Promise((resolve, reject) => {
     const body = Buffer.from(JSON.stringify(payload), "utf8");
-    const req = upstreamRequest(targetUrl(urlPath, payload.model), {
+    const req = upstreamRequest(targetUrl(urlPath, payload.model, gw), {
       method: "POST",
       headers: { ...headers, "content-length": String(body.length) },
     });
@@ -1985,13 +2399,14 @@ function parseRetryAfterMs(headers) {
 }
 
 const GATEWAY_RETRY_DELAYS_MS = [1000, 5000, 10000];
-async function waitForBadGateway(model, count, { headers, gatewayError }, signal, sessionId) {
+async function waitForBadGateway(model, count, { headers, gatewayError }, signal, sessionId, gw = null) {
+  const target = gw || primaryGateway();
   const backoff = Math.min(500 * 2 ** Math.min(count - 1, 5), 15000);
   const retryAfter = parseRetryAfterMs(headers);
   const resetWait = retryAfter > 0 ? Math.min(RETRY_AFTER_CAP_MS, Math.max(500, retryAfter)) : backoff;
   const wait = gatewayError === "502" ? GATEWAY_RETRY_DELAYS_MS[Math.min(count, GATEWAY_RETRY_DELAYS_MS.length) - 1] : resetWait;
-  PROXY_STATE.retries5xx = (PROXY_STATE.retries5xx || 0) + 1;
-  noteSessionRetry(sessionId, 502, model);
+  target.proxyState.retries5xx = (target.proxyState.retries5xx || 0) + 1;
+  noteSessionRetry(sessionId, 502, model, target);
   log(`upstream ${gatewayError} for ${model}; retrying in ${wait / 1000}s (gateway retry ${count})`);
   await waitForRetry(wait, signal);
 }
@@ -2002,7 +2417,8 @@ const LIMIT_RE = /\((\d+)\s+requests?\s+per\s+(minute|hour)\)/i;
 const RETRY_HINT_RE = /\b(?:try again|retry) in\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|secs?|s)\b/i;
 const KEY_LIMIT_RE = /\b(?:tokens?|requests?)\s+per\s+(?:minute|hour)\s+for\s+this\s+API\s+key\b/i;
 
-function learnFrom429(model, headers, text, slot = 0) {
+function learnFrom429(model, headers, text, slot = 0, gw = null) {
+  const target = gw || primaryGateway();
   let retryMs = parseRetryAfterMs(headers);
   let discovered = null;
 
@@ -2019,8 +2435,8 @@ function learnFrom429(model, headers, text, slot = 0) {
 
   // Only the session's own key slot is blocked: a 429 on key 1 must not stall
   // a session pinned to key 2.
-  let lim = limiterFor(model, slot);
-  if (discovered) {
+  let lim = limiterFor(model, slot, target);
+  if (discovered && target.isPrimary) {
     if (!lim) {
       lim = new ModelLimiter(model, discovered.max, discovered.windowMs);
       limiters.set(slot ? `${slot}|${model}` : model, lim);
@@ -2031,7 +2447,7 @@ function learnFrom429(model, headers, text, slot = 0) {
     }
   }
   const keyWide = KEY_LIMIT_RE.test(text || "") || !discovered;
-  if (keyWide) lim = globalLimiterFor(slot) || lim;
+  if (keyWide) lim = globalLimiterFor(slot, false, target) || lim;
   if (lim) {
     lim.blockFor(retryMs, Date.now());
     lim.retries++;
@@ -2075,6 +2491,30 @@ async function handle(req, res) {
     return res.end();
   }
 
+  // Multi-gateway path prefix: `/gw/<id>/...` targets a specific configured
+  // gateway (its upstream, key pool, usage files, limits, and auto-router).
+  // Management routes also accept `?gateway=<id>`. Requests without either
+  // go to the primary gateway (100% backward-compatible with single-gateway).
+  let gw = primaryGateway();
+  const gwMatch = /^\/gw\/([a-zA-Z][a-zA-Z0-9_-]{0,63})(\/.*)?$/.exec(url.pathname);
+  if (gwMatch) {
+    const resolved = resolveGateway(gwMatch[1]);
+    if (!resolved) {
+      return sendJson(res, 404, JSON.stringify({ error: `unknown gateway "${gwMatch[1]}"` }));
+    }
+    gw = resolved;
+    url.pathname = gwMatch[2] || "/";
+  } else if (url.searchParams.has("gateway")) {
+    const qId = url.searchParams.get("gateway");
+    if (qId) {
+      const resolved = resolveGateway(qId);
+      if (!resolved) {
+        return sendJson(res, 404, JSON.stringify({ error: `unknown gateway "${qId}"` }));
+      }
+      gw = resolved;
+    }
+  }
+
   // Replace the running code with the current index.js, no service restart. The
   // custom header makes this a non-simple request, so a web page cannot trigger
   // it: our CORS preflight does not allow the header.
@@ -2087,10 +2527,12 @@ async function handle(req, res) {
     const now = Date.now();
     if (action === 'focus') focus = { session, owner, until: now + 12000 };
     else if (action === 'unfocus') { if (focus.owner === owner && focus.session === session) focus = { session:null, until:0 }; }
-    else if (action === 'pause') holds.set(session,{ until:now+60000, quietSince:now, limiter:globalLimiters.get(sessionKeyPins.get(session) ? `global|${sessionKeyPins.get(session)}` : 'global') });
+    else if (action === 'pause') holds.set(session,{ until:now+60000, quietSince:now, limiter:gw.globalLimiters.get(gw.sessionKeyPins.get(session) ? `global|${gw.sessionKeyPins.get(session)}` : 'global') });
     else if (action === 'resume') holds.delete(session);
     else return sendJson(res,400,'{"error":"invalid action"}');
-    for (const lim of [...globalLimiters.values(),...limiters.values()]) if (lim.queue.length) pumpLimiter(lim);
+    for (const rt of gatewayState.runtimes.values()) {
+      for (const lim of [...rt.globalLimiters.values(), ...rt.limiters.values()]) if (lim.queue.length) pumpLimiter(lim);
+    }
     return sendJson(res,200,'{"ok":true}');
   }
   if (req.method === "POST" && url.pathname === "/admin/reload") {
@@ -2104,6 +2546,9 @@ async function handle(req, res) {
   if (req.method === "GET" && url.pathname === "/healthz") {
     return send(res, 200, "text/plain", "prism-proxy OK\n");
   }
+  if (req.method === "GET" && url.pathname === "/gateways") {
+    return send(res, 200, "application/json", JSON.stringify({ gateways: gatewaySummaries() }, null, 2) + "\n", CORS_HEADERS);
+  }
   if (req.method === "GET" && url.pathname === "/keys/reveal") {
     // The only route that returns a full key. It answers one key per request,
     // only to loopback, and refuses browser pages (http/https origins), so a web
@@ -2114,25 +2559,25 @@ async function handle(req, res) {
       return sendJson(res, 403, JSON.stringify({ error: "not available to this origin" }));
     }
     const slot = Number(url.searchParams.get("slot"));
-    if (!Number.isInteger(slot) || slot < 1 || slot > keyPool.length) {
+    if (!Number.isInteger(slot) || slot < 1 || slot > gw.keyPool.length) {
       return sendJson(res, 404, JSON.stringify({ error: "no such key" }));
     }
-    return send(res, 200, "application/json", JSON.stringify({ slot, key: keyPool[slot - 1] }) + "\n",
+    return send(res, 200, "application/json", JSON.stringify({ gateway: gw.id, slot, key: gw.keyPool[slot - 1] }) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": origin || "null" });
   }
 
   if (url.pathname === "/keys") {
     if (req.method === "GET") {
-      return send(res, 200, "application/json", JSON.stringify(keysReport(), null, 2) + "\n", CORS_HEADERS);
+      return send(res, 200, "application/json", JSON.stringify(keysReport(gw), null, 2) + "\n", CORS_HEADERS);
     }
     if (req.method === "POST") {
       const raw = await readBody(req);
       let body = {};
       try { body = JSON.parse(raw.toString("utf8") || "{}"); } catch {}
 
-      const result = applyKeysUpdate(body);
+      const result = applyKeysUpdate(body, gw);
       if (!result.ok) return sendJson(res, result.status, JSON.stringify({ error: result.error }));
-      return send(res, 200, "application/json", JSON.stringify(keysReport(), null, 2) + "\n", CORS_HEADERS);
+      return send(res, 200, "application/json", JSON.stringify(keysReport(gw), null, 2) + "\n", CORS_HEADERS);
     }
   }
 
@@ -2144,20 +2589,20 @@ async function handle(req, res) {
       if (Array.isArray(parsed.models)) requested = parsed.models.filter((m) => typeof m === "string" && m);
     } catch {}
 
-    const models = requested && requested.length
-      ? [...new Set(requested)]
-      : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
-        .split(",").map((s) => s.trim()).filter(Boolean);
+    const defaultModels = gw.isPrimary
+      ? (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(",")).split(",").map((s) => s.trim()).filter(Boolean)
+      : (gw.autoRouter ? gw.autoRouter.order.map((c) => c.model) : []);
+    const models = requested && requested.length ? [...new Set(requested)] : defaultModels;
 
-    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
-    log(`ping ${models.length} model(s) via POST /ping: ${models.join(" ")}`);
-    const reply = await runPing({ models });
-    log(`ping done: ${reply.results.map((r) => `${r.model}=${r.ok ? "ok" : r.skipped ? "skipped" : "fail"}`).join(" ")}`);
+    if (req.headers.authorization) gw.authState.lastAuthHeader = req.headers.authorization;
+    log(`ping [${gw.id}] ${models.length} model(s) via POST /ping: ${models.join(" ")}`);
+    const reply = await runPing({ models, gateway: gw.id });
+    log(`ping [${gw.id}] done: ${reply.results.map((r) => `${r.model}=${r.ok ? "ok" : r.skipped ? "skipped" : "fail"}`).join(" ")}`);
     return send(res, 200, "application/json", JSON.stringify(reply, null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/usage") {
-    return send(res, 200, "application/json", JSON.stringify(usageReport(), null, 2) + "\n",
+    return send(res, 200, "application/json", JSON.stringify(usageReport(gw), null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/limits") {
@@ -2165,7 +2610,7 @@ async function handle(req, res) {
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/status") {
-    return send(res, 200, "application/json", JSON.stringify(statusReport(), null, 2) + "\n",
+    return send(res, 200, "application/json", JSON.stringify(statusReport(gw), null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
 
@@ -2176,6 +2621,24 @@ async function handle(req, res) {
   res.once("close", () => { if (!res.writableEnded) abort.abort(); });
   let meta = readRequest(body);
   let model = meta.model;
+  // Auto-router alias resolution: a client asking for `models.auto.id` (e.g.
+  // "auto") gets rewritten, right here before any model-keyed logic below
+  // (limiters, context windows, vision) runs, to whichever real candidate
+  // model the auto-router currently prefers. Every later success/failure
+  // signal for this request is then reported against that REAL model id, and
+  // if that candidate fails with a 5xx/transport error we fail over to the
+  // next-highest-weight healthy candidate in `triedCandidates`.
+  let autoRouted = false;
+  const triedCandidates = new Set();
+  if (gw.autoRouter && model && model === gw.autoRouterAlias) {
+    const picked = gw.autoRouter.pick();
+    if (picked) {
+      body = rewriteModel(body, picked);
+      model = picked;
+      autoRouted = true;
+      triedCandidates.add(picked);
+    }
+  }
   const isChat = url.pathname.includes("/chat/completions");
   const isResponses = req.method === "POST" && /^\/(?:v1\/)?responses\/?$/.test(url.pathname);
   const isMessages = req.method === "POST" && /^\/(?:v1\/)?messages\/?$/.test(url.pathname);
@@ -2193,23 +2656,23 @@ async function handle(req, res) {
   const policy = { background:req.headers['x-prism-priority'] === 'background', ancestors:String(req.headers['x-prism-ancestors'] || '').split(',').filter(Boolean).slice(0,64) };
   // With a key pool configured, this request goes out on the key its session is
   // pinned to, and follows that key's windows rather than the shared ones.
-  const keySlot = keySlotForSession(sessionId);
-  if (keySlot >= 1 && keySlot <= keyPool.length) {
-    req.headers.authorization = `Bearer ${keyPool[keySlot - 1]}`;
-    if (req.headers["x-api-key"]) req.headers["x-api-key"] = keyPool[keySlot - 1];
+  const keySlot = keySlotForSession(sessionId, gw);
+  if (keySlot >= 1 && keySlot <= gw.keyPool.length) {
+    req.headers.authorization = `Bearer ${gw.keyPool[keySlot - 1]}`;
+    if (req.headers["x-api-key"]) req.headers["x-api-key"] = gw.keyPool[keySlot - 1];
   }
   const started = Date.now();
 
-  log(`req ${req.method} ${url.pathname} model=${model || "-"} stream=${meta.stream} bytes=${body.length} max_tokens=${meta.maxTokens ?? "default"} key=${keySlot || "-"}`);
+  log(`req [${gw.id}] ${req.method} ${url.pathname} model=${model || "-"} stream=${meta.stream} bytes=${body.length} max_tokens=${meta.maxTokens ?? "default"} key=${keySlot || "-"}`);
 
-  PROXY_STATE.requests++;
-  PROXY_STATE.active++;
+  gw.proxyState.requests++;
+  gw.proxyState.active++;
   let spill = null; // { target, from } while this request is served by a fallback
   // Mark the session live, with a request in flight, for the panel's session list.
-  const sessionAct = sessionId ? touchSession(sessionId, model) : null;
+  const sessionAct = sessionId ? touchSession(sessionId, model, gw) : null;
   if (sessionAct) { sessionAct.active++; sessionAct.ancestors = policy.ancestors; sessionAct.background = policy.background; }
   try {
-    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
+    if (req.headers.authorization) gw.authState.lastAuthHeader = req.headers.authorization;
     if (isChat) body = trimOldImages(body);
     if (isMessages && model) body = normalizeClaudeThinking(body, model);
     if ((isChat || isMessages || isResponses) && model) body = defaultStream(body);
@@ -2223,7 +2686,7 @@ async function handle(req, res) {
         body = trimmed;
       }
     }
-    if (isChat && model && !String(model).startsWith(KLY_PREFIX)) {
+    if (gw.isPrimary && isChat && model && !String(model).startsWith(KLY_PREFIX)) {
       body = await visionHandoff(body, model, req.headers.authorization, false, keySlot, sessionId, policy, signal);
       const after = readRequest(body);
       if (after.model) meta = after;
@@ -2239,7 +2702,7 @@ async function handle(req, res) {
     // Compaction: no tools + a large prompt. Wait for other requests to settle
     // so it does not compete for the per-minute window, then run it with a
     // fallback model if the provider blocks the summary.
-    if (isChat && model && looksLikeCompaction(meta)) {
+    if (gw.isPrimary && isChat && model && looksLikeCompaction(meta)) {
       await deferWhileBusy(model, signal);
       return await runCompaction(req, res, url, body, model, keySlot, signal, policy);
     }
@@ -2269,6 +2732,7 @@ async function handle(req, res) {
 
     // Send this request to the overflow model instead of waiting on `model`.
     const spillOver = (why) => {
+      if (!gw.isPrimary) return false;
       const rule = OVERFLOW.get(model);
       if (!rule || spilledFrom) return false;
       spilledFrom = model;
@@ -2290,7 +2754,7 @@ async function handle(req, res) {
 
     // A request that carries images may be refused upstream; if so it is retried
     // once with the images captioned. Only possible when a vision model exists.
-    const reqJson = isChat && VISION_ENABLED ? readRequest(body).json : null;
+    const reqJson = gw.isPrimary && isChat && VISION_ENABLED ? readRequest(body).json : null;
     let imageFallback = !!reqJson && model !== VISION_MODEL && collectImageParts(reqJson).length > 0;
 
     const textRequest = isChat || isResponses || isMessages;
@@ -2300,16 +2764,36 @@ async function handle(req, res) {
     let klyFixups = 0;
     const budgetStart = Date.now();
     const reserveAttempt = async (maxWaitMs) => {
-      PROXY_STATE.queued++;
+      gw.proxyState.queued++;
       const budget = textRequest ? forecastSessionTokens(sessionAct, estTokens, meta.maxTokens) : 0;
       if (sessionAct) sessionAct.forecast = budget;
-      try { return await acquire(model, estTokens, maxWaitMs, keySlot, signal, budget, sessionId, policy); } finally { PROXY_STATE.queued--; }
+      try { return await acquire(model, estTokens, maxWaitMs, keySlot, signal, budget, sessionId, policy, gw); } finally { gw.proxyState.queued--; }
+    };
+    // Record a candidate failure on the auto-router and, if this request was
+    // auto-routed and another untried candidate exists, switch to it right away.
+    const tryAutoFailover = (reason) => {
+      if (!gw.autoRouter) return false;
+      if (gw.autoRouter.has(model)) gw.autoRouter.reportFailure(model);
+      if (!autoRouted) return false;
+      const next = gw.autoRouter.pickNext(triedCandidates);
+      if (!next) return false;
+      log(`auto-router [${gw.id}] failover ${model} -> ${next} (${reason})`);
+      body = rewriteModel(body, next);
+      estTokens = estimateTokens(body, meta.maxTokens);
+      model = next;
+      triedCandidates.add(next);
+      if (sessionAct) sessionAct.model = next;
+      gatewayAttempts = 0;
+      serverAttempts = 0;
+      rateAttempts = 0;
+      reservation = null;
+      return true;
     };
     while (!signal.aborted && !res.writableEnded) {
       // KLYAPI meters its own key, not PrismRouter's: the prism per-minute
       // request/token windows do not apply to a kly/* reroute.
-      if ((textRequest || isImage) && model && !isKly && (sessionId || hasLimiter(model, keySlot))) {
-        const rule = !gatewayAttempts && !spilledFrom && OVERFLOW.get(model);
+      if ((textRequest || isImage) && model && !isKly && (sessionId || hasLimiter(model, keySlot, gw))) {
+        const rule = gw.isPrimary && !gatewayAttempts && !spilledFrom && OVERFLOW.get(model);
         reservation = await reserveAttempt(rule ? rule.maxWaitMs : 0);
         if (reservation?.spill) {
           spillOver(`a slot would take over ${rule.maxWaitMs / 1000}s`);
@@ -2328,15 +2812,21 @@ async function handle(req, res) {
         hasTools: Array.isArray(meta.json?.tools) && meta.json.tools.length > 0,
         kly: isKly,
         retry429: !!model && (textRequest || isImage),
+        gateway: gw,
+        autoFailover: autoRouted,
       });
       if (signal.aborted) return;
       if (result.gatewayError) {
-        await waitForBadGateway(model, ++gatewayAttempts, result, signal, sessionId);
+        if (tryAutoFailover(`gateway ${result.gatewayError}`)) continue;
+        await waitForBadGateway(model, ++gatewayAttempts, result, signal, sessionId, gw);
         continue;
       }
       gatewayAttempts = 0;
       if (result.done) {
-        const tokens = recordUsage(model, result, Date.now() - started, keySlot, isImage);
+        if (gw.autoRouter?.has(model) && result.status >= 200 && result.status < 500) {
+          gw.autoRouter.reportSuccess(model);
+        }
+        const tokens = recordUsage(model, result, Date.now() - started, keySlot, isImage, gw);
         if (textRequest && sessionAct && tokens > 0) sessionAct.contextTokens = tokens;
         const measured = tokens ?? estTokens + Math.ceil((isImage ? 0 : result.bytes || 0) / 4);
         // The gateway can meter the admission estimate even when the reply uses fewer tokens.
@@ -2381,18 +2871,21 @@ async function handle(req, res) {
         continue;
       }
       if (result.serverError) {
-        // 5xx from the gateway or its CDN. Usually transient; retry the same
-        // body with backoff, and record it per session for the UI. A stream
-        // error (upstream_rejected_request) is NOT transient: the provider
-        // refused the body, and the same body will be refused again, so it is
-        // forwarded after the first attempt.
+        // 5xx from the gateway or its CDN. If this request is auto-routed and
+        // another candidate is available, fail over immediately instead of
+        // burning retries on a down model.
+        if (tryAutoFailover(`HTTP ${result.status}`)) continue;
+        // Usually transient; retry the same body with backoff, and record it
+        // per session for the UI. A stream error (upstream_rejected_request) is
+        // NOT transient: the provider refused the body, and the same body will
+        // be refused again, so it is forwarded after the first attempt.
         const attemptNo = (serverAttempts += 1);
-        PROXY_STATE.retries5xx = (PROXY_STATE.retries5xx || 0) + 1;
-        noteSessionRetry(sessionId, result.status, model);
+        gw.proxyState.retries5xx = (gw.proxyState.retries5xx || 0) + 1;
+        noteSessionRetry(sessionId, result.status, model, gw);
         const refused = result.text?.includes("upstream_rejected_request") || result.text?.includes("Provider returned error");
         if (attemptNo > MAX_5XX_RETRIES || refused || Date.now() - budgetStart > RATE_LIMIT_BUDGET_MS) {
           log(`upstream ${result.status} for ${model} after ${attemptNo - 1} retries${refused ? " (provider refused the body)" : ""}; forwarding it (${body.length} bytes)`);
-          clearSessionRetry(sessionId);
+          clearSessionRetry(sessionId, gw);
           return sendJson(res, result.status, result.text);
         }
         const wait = Math.min(500 * 2 ** (attemptNo - 1), 15000);
@@ -2400,16 +2893,16 @@ async function handle(req, res) {
         await waitForRetry(wait, signal);
         continue;
       }
-      const { retryMs, keyWide } = learnFrom429(model, result.headers, result.text, keySlot);
+      const { retryMs, keyWide } = learnFrom429(model, result.headers, result.text, keySlot, gw);
       reconcileTokens(reservation, 0, 0);
       if (++rateAttempts > MAX_429_RETRIES || Date.now() - budgetStart + retryMs > RATE_LIMIT_BUDGET_MS) {
         log(`429 budget exhausted for ${model}, forwarding the 429`);
         const retryAfter = result.headers["retry-after"] || String(Math.ceil(retryMs / 1000));
         return sendJson(res, result.status, result.text, { "retry-after": retryAfter });
       }
-      PROXY_STATE.retries++;
-      noteSessionRetry(sessionId, result.status, model);
-      const rule = OVERFLOW.get(model);
+      gw.proxyState.retries++;
+      noteSessionRetry(sessionId, result.status, model, gw);
+      const rule = gw.isPrimary ? OVERFLOW.get(model) : null;
       if (!keyWide && rule && !spilledFrom && retryMs > rule.maxWaitMs) {
         spillOver(`upstream 429, retry in ${Math.round(retryMs / 1000)}s`);
         continue;
@@ -2420,9 +2913,9 @@ async function handle(req, res) {
   } finally {
     if (spill) clearOverflowActive(spill.target, spill.from);
     if (sessionAct) sessionAct.active = Math.max(0, sessionAct.active - 1);
-    clearSessionRetry(sessionId);
-    PROXY_STATE.active--;
-    log(`done ${url.pathname} model=${model || "-"} in ${Date.now() - started}ms`);
+    clearSessionRetry(sessionId, gw);
+    gw.proxyState.active--;
+    log(`done [${gw.id}] ${url.pathname} model=${model || "-"} in ${Date.now() - started}ms`);
   }
 }
 
@@ -2553,11 +3046,15 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
     let tail = "";
     const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
 
+    const gw = opts.gateway || primaryGateway();
     const failTransport = (err) => {
       if (settled) return;
       if (opts.signal?.aborted || res.destroyed) return finish({ done: true });
       const failure = upstreamTransportFailure(err, opts.retry5xx && !res.headersSent);
       if (failure.gatewayError) return finish(failure);
+      if (opts.autoFailover && !res.headersSent) {
+        return finish({ serverError: true, status: failure.status, headers: failure.headers || {}, text: failure.text });
+      }
       if (res.headersSent) res.destroy();
       else sendJson(res, failure.status, failure.text);
       finish({ done: true });
@@ -2573,7 +3070,7 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       // per-turn effort".
       const target = opts.kly
         ? new URL(`/api/v1${url.pathname.replace(/^\/v1(?=\/)/, "")}${url.search}`, KLY_ORIGIN)
-        : targetUrl(url.pathname + url.search, model);
+        : targetUrl(url.pathname + url.search, model, gw);
       up = upstreamRequest(target, { method: req.method, headers, signal: opts.signal });
     } catch (err) {
       return failTransport(err);
@@ -2583,7 +3080,7 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
 
     up.on("response", (rawRes) => {
       const status = rawRes.statusCode || 502;
-      recordHttpError(status, model, req);
+      recordHttpError(status, model, req, gw);
       if (status === 502 && opts.retry5xx) {
         finish({ gatewayError: "502", headers: rawRes.headers });
         rawRes.destroy();
@@ -2621,11 +3118,11 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       delete hdrs.connection;
       if (dec) delete hdrs["content-encoding"]; // the bytes below are already decoded
 
-      if (status === 200 && req.method === "GET" && /^\/(?:v1\/)?models\/?$/.test(url.pathname) && ROOT_PATH !== UPSTREAM_PATH) {
+      if (status === 200 && req.method === "GET" && /^\/(?:v1\/)?models\/?$/.test(url.pathname) && gw.isPrimary && gw.rootPath !== gw.upstreamPath) {
         const auth = {};
         for (const name of ["authorization", "x-api-key"]) if (headers[name]) auth[name] = headers[name];
         delete hdrs.etag;
-        readBody(upRes).then((raw) => appendRootModels(raw, auth, url.search)).then((catalog) => {
+        readBody(upRes).then((raw) => appendRootModels(raw, auth, url.search, gw)).then((catalog) => {
           res.writeHead(status, hdrs);
           res.end(catalog);
           finish({ done: true });
@@ -3269,46 +3766,48 @@ function sendJson(res, status, text, headers) {
 // One implementation for both POST /keys and the keysUpdate RPC, so the two can
 // never drift apart. Returns { ok: true } or { ok: false, status, error }; the
 // HTTP handler forwards `status`, the RPC method throws with `error`.
-function applyKeysUpdate(body) {
+function applyKeysUpdate(body, gw = null) {
+  const target = normalizeGatewayArg(gw ?? body?.gateway);
+  const { pool, pins, activity } = keyStoreFor(target);
   if (Array.isArray(body.keys)) {
-    replaceArray(keyPool, [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS));
+    replaceArray(pool, [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS));
   } else if (Number.isInteger(body.set) && typeof body.key === "string" && body.key.trim()) {
     // Address one slot directly, which is what the panel's Key 1 / Key 2
     // fields use.
     const n = body.set;
     if (n < 1 || n > MAX_KEYS) return { ok: false, status: 400, error: `slot must be 1..${MAX_KEYS}` };
     const k = body.key.trim();
-    while (keyPool.length < n) keyPool.push("");
-    keyPool[n - 1] = k;
-    replaceArray(keyPool, keyPool.filter(Boolean).slice(0, MAX_KEYS));
+    while (pool.length < n) pool.push("");
+    pool[n - 1] = k;
+    replaceArray(pool, pool.filter(Boolean).slice(0, MAX_KEYS));
   } else if (body.pin && typeof body.pin.session === "string" && Number.isInteger(body.pin.key)) {
     const slot = body.pin.key;
-    if (slot < 1 || slot > keyPool.length) {
-      return { ok: false, status: 400, error: `no key ${slot}; ${keyPool.length} configured` };
+    if (slot < 1 || slot > pool.length) {
+      return { ok: false, status: 400, error: `no key ${slot}; ${pool.length} configured` };
     }
-    sessionKeyPins.set(body.pin.session, slot);
-    const a = sessionActivity.get(body.pin.session);
+    pins.set(body.pin.session, slot);
+    const a = activity.get(body.pin.session);
     if (a) a.slots = []; // reset: the old slots were on a different key's limiter
-    log(`pinned session ${body.pin.session} to key ${slot}`);
+    log(`pinned [${target.id}] session ${body.pin.session} to key ${slot}`);
   } else if (typeof body.unpin === "string") {
-    sessionKeyPins.delete(body.unpin);
-    log(`unpinned session ${body.unpin}`);
+    pins.delete(body.unpin);
+    log(`unpinned [${target.id}] session ${body.unpin}`);
   } else if (typeof body.add === "string" && body.add.trim()) {
     const k = body.add.trim();
-    if (keyPool.includes(k)) return { ok: false, status: 409, error: "key already configured" };
-    if (keyPool.length >= MAX_KEYS) return { ok: false, status: 409, error: `at most ${MAX_KEYS} keys` };
-    keyPool.push(k);
+    if (pool.includes(k)) return { ok: false, status: 409, error: "key already configured" };
+    if (pool.length >= MAX_KEYS) return { ok: false, status: 409, error: `at most ${MAX_KEYS} keys` };
+    pool.push(k);
   } else if (Number.isInteger(body.remove) && body.remove >= 1) {
-    if (body.remove <= keyPool.length) {
-      keyPool.splice(body.remove - 1, 1);
-      remapPinsAfterRemoval(body.remove);
+    if (body.remove <= pool.length) {
+      pool.splice(body.remove - 1, 1);
+      remapPinsAfterRemoval(body.remove, target);
     }
   } else {
     return { ok: false, status: 400, error: 'send {"keys":[...]}, {"add":"<key>"} or {"remove":<index>}' };
   }
 
-  saveKeys();
-  log(`keys updated: ${keyPool.length} configured (${keyPool.map(maskKey).join(", ") || "none"})`);
+  saveKeys(target);
+  log(`keys [${target.id}] updated: ${pool.length} configured (${pool.map(maskKey).join(", ") || "none"})`);
   return { ok: true };
 }
 
@@ -3323,6 +3822,7 @@ export const ProxyRpc = {
   id: "prism.panel",
   events: {},
   methods: {
+    gateways: { input: obj, output: obj },
     usage: { input: obj, output: obj },
     status: { input: obj, output: obj },
     limits: { input: obj, output: obj },
@@ -3344,14 +3844,15 @@ export const ProxyRpc = {
 };
 
 async function runPing(config) {
+  const target = normalizeGatewayArg(config?.gateway);
   const requested = Array.isArray(config?.models) ? config.models.filter((m) => typeof m === "string" && m) : null;
-  const models = requested && requested.length
-    ? [...new Set(requested)]
-    : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
-      .split(",").map((s) => s.trim()).filter(Boolean);
-  const auth = authState.lastAuthHeader || null;
-  const results = await pingModels(models, auth);
-  return { updated: Date.now(), prompt: PING_PROMPT, results };
+  const fallbackList = target.isPrimary
+    ? (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(",")).split(",").map((s) => s.trim()).filter(Boolean)
+    : (target.autoRouter ? target.autoRouter.order.map((c) => c.model) : []);
+  const models = requested && requested.length ? [...new Set(requested)] : fallbackList;
+  const auth = target.authState.lastAuthHeader || null;
+  const results = await pingModels(models, auth, target);
+  return { gateway: target.id, updated: Date.now(), prompt: PING_PROMPT, results };
 }
 
 // ---- server ----------------------------------------------------------------
@@ -3403,8 +3904,15 @@ async function startServer(port, mode) {
   }
   // Only the copy that will serve loads the state files. A duplicate copy stops
   // above and never reads or writes them.
+  if (mode === "standalone" && process.env.PRISM_PROXY_GATEWAYS) setupGateways({});
   loadUsage();
   loadKeys();
+  for (const rt of gatewayState.runtimes.values()) {
+    if (!rt.isPrimary) {
+      loadUsage(rt);
+      loadKeys(rt);
+    }
+  }
   globalThis.__prismProxyServer = server;
   server.__prismPort = port;
 
@@ -3416,6 +3924,7 @@ async function startServer(port, mode) {
         .map(([k, v]) => `${k}=${v.max}/${v.windowMs / 1000}s`).join(" ");
       log(`listening (${mode}) on http://${LISTEN_HOST}:${port} -> ${UPSTREAM.href}`);
       log(`limits: ${lim || "none"}${LIMIT_FALLBACK ? ` (fallback ${LIMIT_FALLBACK.max}/${LIMIT_FALLBACK.windowMs / 1000}s)` : ""}`);
+      if (GLOBAL_DAY_LIMIT) log(`tokens-per-day budget: ${GLOBAL_DAY_LIMIT.max} tokens / ${Math.round(GLOBAL_DAY_LIMIT.windowMs / 3600000)}h rolling window`);
       log(`vision: ${VISION_ENABLED ? `on model=${VISION_MODEL} targets=${VISION_TARGETS.join(",")}` : "off"}`);
       log(`compaction: ${COMPACTION_ENABLED ? `on handoff=${COMPACTION_MODEL} minPrompt=${COMPACTION_MIN_CHARS} chars` : "off"}`);
     });
@@ -3513,6 +4022,15 @@ async function hotReload() {
 export default {
   id: "prism",
   async setup(ctx) {
+    // Normalizes `ctx.options.gateways` (if any) into gatewayState, applies
+    // gateways[0]'s limits, and starts its auto-router if configured. Must
+    // run before startServer() so the first-created global limiter already
+    // reflects any configured override. See setupGateways()'s own comment for
+    // why this call passes ctx.options through rather than reading it again
+    // later - the in-process hotReload() path below calls setup({}) with no
+    // options at all, and setupGateways() must not treat that as "the
+    // gateways option was removed".
+    setupGateways(ctx?.options);
     // A hot reload replaces only the HTTP proxy code. There is no plugin ctx in
     // that path (hotReload passes {}), so skip the catalog/RPC wiring, which the
     // host already owns, and just bind the port with the new code.
@@ -3542,22 +4060,25 @@ export default {
     // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
     // through JSON keeps the RPC responses strictly identical to the HTTP ones.
     const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
-    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, limitsReport, keysReport, applyKeysUpdate, runPing });
+    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing, limitsReport, gatewaySummaries });
+    reporters.gatewaySummaries ||= gatewaySummaries;
     try {
       if (ctx?.rpc?.register) {
         await ctx.rpc.register(ProxyRpc, {
           // The dispatcher always awaits the handler's return value (t(a).then(...)),
           // so a handler that returns a plain object instead of a Promise fails with
           // "t(a).then is not a function" — async here isn't optional.
-          usage: async () => jsonSafe(reporters.usageReport()),
-          status: async () => jsonSafe(reporters.statusReport()),
+          gateways: async () => jsonSafe({ gateways: reporters.gatewaySummaries() }),
+          usage: async (input) => jsonSafe(reporters.usageReport(input?.gateway)),
+          status: async (input) => jsonSafe(reporters.statusReport(input?.gateway)),
           limits: async () => jsonSafe(reporters.limitsReport()),
-          keysList: async () => {
-            try { return jsonSafe(reporters.keysReport()); }
+          keysList: async (input) => {
+            try { return jsonSafe(reporters.keysReport(input?.gateway)); }
             catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }
           },
           keysUpdate: async (input, context) => {
-            const result = reporters.applyKeysUpdate(input || {});
+            const payload = input || {};
+            const result = reporters.applyKeysUpdate(payload, payload.gateway);
             if (!result.ok) {
               // Declared error, so the panel receives { status, error } instead
               // of an opaque transport failure.
@@ -3565,7 +4086,7 @@ export default {
               if (rejected) throw rejected;
               throw new Error(result.error);
             }
-            return jsonSafe(reporters.keysReport());
+            return jsonSafe(reporters.keysReport(payload.gateway));
           },
           ping: async (input) => jsonSafe(await reporters.runPing(input || {})),
         });

@@ -25,6 +25,8 @@ async function loadProxyModule(t, { upstream = "http://127.0.0.1:1/doway/v1" } =
   await copyFile(new URL("../queue-policy.mjs", import.meta.url), join(dir, "queue-policy.mjs"));
   await mkdir(join(dir, "server"), { recursive: true });
   await copyFile(new URL("../server/usage.js", import.meta.url), join(dir, "server", "usage.js"));
+  await copyFile(new URL("../server/gateway-config.js", import.meta.url), join(dir, "server", "gateway-config.js"));
+  await copyFile(new URL("../server/auto-router.js", import.meta.url), join(dir, "server", "auto-router.js"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   process.env.PRISM_PROXY_PORT = String(port);

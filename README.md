@@ -231,6 +231,93 @@ server, so the package must be installed on the Desktop machine too — with
 plugin's RPC on the session's own server, not a hard-coded `127.0.0.1`, so it
 works when the panel and the proxy are on different machines.
 
+## Multiple gateways, custom limits, and auto router
+
+You can manage more than one upstream provider/gateway from the same plugin
+instance by adding `options.gateways` in `opencode.json` (or
+`PRISM_PROXY_GATEWAYS` as a JSON array when running standalone):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./prism",
+      "options": {
+        "proxy": true,
+        "gateways": [
+          {
+            "id": "prism",
+            "label": "Prism usage",
+            "upstream": "https://claude.c00l.site/doway/v1",
+            "keysFile": "keys.json",
+            "limits": { "rpm": 30, "tpm": 10000000, "tokensPerDay": null }
+          },
+          {
+            "id": "openrouter",
+            "label": "OpenRouter",
+            "upstream": "https://openrouter.ai/api/v1",
+            "keysFile": "keys.openrouter.json",
+            "limits": { "rpm": 20, "tpm": 2000000, "tokensPerDay": 50000000 },
+            "models": {
+              "auto": {
+                "id": "auto",
+                "candidates": [
+                  { "model": "anthropic/claude-sonnet-4.6", "weight": 10 },
+                  { "model": "openai/gpt-5", "weight": 5 }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+- **Backward compatibility:** when `options.gateways` is omitted or empty, the
+  plugin behaves identically to the single-provider PrismRouter setup (all
+  existing `PRISM_PROXY_*` env vars, routes, and RPC calls are unchanged).
+- **Routing & isolation:** all gateways share the same localhost listener
+  (`127.0.0.1:17334`). The first gateway serves `/v1/...` (and `/gw/<id>/v1/...`);
+  every additional gateway serves `/gw/<id>/v1/...` with its own upstream URL,
+  key pool (`keys.<id>.json` by default, or `keysFile` / inline `keys`), usage
+  history (`.prism-usage.<id>.json(l)`), rate limiters, and RPC scope
+  (`{ "gateway": "<id>" }` on `usage`, `status`, `keysList`, `keysUpdate`,
+  `ping`, plus `prism.panel/gateways` to list them).
+- **Automatic Desktop tabs:** each configured gateway gets its own side-panel
+  tab (and `+` menu / command entry) automatically, and an in-panel provider
+  tab switcher appears whenever more than one gateway is active so you can
+  switch views even on a Desktop-only (`"proxy": false`) machine.
+- **Custom limits (`rpm`, `tpm`, `tokensPerDay`):** each gateway has independent
+  per-key RPM, TPM, and optional `tokensPerDay` caps (`null` or `0` disables a
+  cap). `tokensPerDay` uses a **rolling 24-hour window** (configurable via
+  `limits.dayWindowMs`) rather than a midnight calendar reset, so it reuses the
+  same sliding-window queue as RPM/TPM and avoids sudden burst cliffs at
+  midnight. When exhausted, requests queue until older reservations age out of
+  the window rather than immediately failing with 429. Also available via env
+  var `PRISM_PROXY_GLOBAL_TOKENS_PER_DAY` (e.g. `global=50000000/24h`).
+- **Auto router (`models.auto`):** optional per-gateway alias (default model id
+  `"auto"`, overridable with `models.auto.id`) backed by a weighted list of
+  candidate models:
+  - **Weight convention:** **higher weight = more preferred** (e.g. weight `10`
+    is preferred over weight `5`; equal weights preserve list order). Weights
+    are strict preference ranks, not traffic-split percentages.
+  - **Failover:** if a candidate returns a 5xx/502 or transport error, an
+    auto-routed request immediately fails over mid-request to the
+    next-highest-weight healthy candidate so the client turn succeeds.
+  - **Cooldown & recovery:** consecutive failures on a candidate increment its
+    failure streak; reaching `failureThreshold` (default `3`) marks it unhealthy
+    for `cooldownMs` (default `60000` ms), doubling on repeated episodes up to
+    `maxCooldownMs` (default `900000` ms / 15 min). Subsequent requests skip
+    candidates in cooldown until the cooldown elapses (or an explicit success
+    clears it immediately), then automatically recover back toward the
+    highest-weight candidate. If all candidates are in cooldown, the one
+    recovering soonest is chosen rather than refusing the request.
+  - **Panel visibility:** `status.autoRouter` reports `{ id, active, preferred,
+    reason, candidates }`, and the Desktop panel displays the active model and
+    fallback reason whenever failover is active.
+
 ## Upgrading from the split `prism-proxy` + `desktop-usage-panel` setup
 
 If your `opencode.json` still lists the old two-package setup — a server-only
@@ -322,9 +409,11 @@ process.
 
 ## Files
 
-- `index.js` - the plugin: proxy, limiter, key pool, usage accounting, RPC surface
+- `index.js` - the plugin: proxy, limiter, key pool, usage accounting, multi-gateway routing, RPC surface
 - `server/usage.js` - catalog sync, session scheduling and the model transform
-- `gui-experimental.cjs` - OpenCode Desktop sidebar panel
+- `server/gateway-config.js` - `options.gateways` validation and normalization
+- `server/auto-router.js` - weighted candidate preference, failover and cooldown recovery
+- `gui-experimental.cjs` - OpenCode Desktop sidebar panel (single & multi-gateway tabs)
 - `queue-policy.mjs` - shared focus/background pacing policy
 - `opencode.prism.json` - OpenCode provider block (kept for reference)
 - `keys.json.example` - placeholder key file

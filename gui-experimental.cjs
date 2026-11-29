@@ -24,6 +24,7 @@ const schedulingRpc = { id:'prism.scheduling', events:{}, methods:{control:{inpu
 // Deliberately absent here too: key reveal stays HTTP-only and loopback-restricted.
 const panelObj = { type: "object", additionalProperties: true };
 const panelRpc = { id: "prism.panel", events: {}, methods: {
+  gateways: { input: panelObj, output: panelObj },
   usage: { input: panelObj, output: panelObj },
   status: { input: panelObj, output: panelObj },
   limits: { input: panelObj, output: panelObj },
@@ -58,14 +59,37 @@ async function httpJson(url, opts) {
   return j;
 }
 
-// Live retry state from the proxy's /status, read by the composer pill. One
-// signal for every window, refreshed once a second.
+// Live retry & rate state from the proxy's /status, per gateway. The default
+// signal (`proxyStatus`) tracks the primary gateway; secondary gateways each
+// get their own signal on demand.
 const [proxyStatus, setProxyStatus] = createSignal(null);
 const [planLimits, setPlanLimits] = createSignal(null);
-// Last fetched panel snapshots cached at module scope so switching sessions
-// (which mounts a fresh panel DOM before the first refresh settles) renders
-// immediately with current data instead of showing "…" / empty tables for 5s+.
-const panelCache = { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0 };
+const gatewayStatusSignals = new Map();
+function statusSignalFor(gwId) {
+  if (!gwId) return [proxyStatus, setProxyStatus];
+  let pair = gatewayStatusSignals.get(gwId);
+  if (!pair) {
+    pair = createSignal(null);
+    gatewayStatusSignals.set(gwId, pair);
+  }
+  return pair;
+}
+// Known configured gateways (from plugin options and/or live status().gateways).
+const [knownGateways, setKnownGateways] = createSignal([]);
+// Last fetched panel snapshots cached per gateway at module scope so switching
+// sessions or tabs renders immediately with current data instead of flashing
+// "…" / empty tables for 5s+.
+function makeCache() {
+  return { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0 };
+}
+const panelCache = makeCache();
+const gatewayCaches = new Map();
+function cacheFor(gwId) {
+  if (!gwId) return panelCache;
+  let c = gatewayCaches.get(gwId);
+  if (!c) { c = makeCache(); gatewayCaches.set(gwId, c); }
+  return c;
+}
 
 const WINDOWS = ["24u", "24h", "7d", "30d", "all"];
 
@@ -179,7 +203,30 @@ function money(n) {
 
 const BORDER = "1px solid rgba(127,127,127,.18)";
 
-function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel) {
+function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel, gwOpts = {}) {
+  const initialGwId = gwOpts.gatewayId || null;
+  const [activeGw, setActiveGw] = createSignal(initialGwId);
+  const currentGwId = () => activeGw();
+  const isPrimaryGw = () => {
+    const id = currentGwId();
+    if (!id) return true;
+    const list = knownGateways();
+    if (!list.length) return gwOpts.isPrimary !== false;
+    return list[0].id === id;
+  };
+  const cacheForActive = () => {
+    const id = currentGwId();
+    return isPrimaryGw() ? panelCache : cacheFor(id);
+  };
+  const activeStatus = () => {
+    const id = currentGwId();
+    return (isPrimaryGw() ? proxyStatus : statusSignalFor(id)[0])();
+  };
+  const setActiveStatus = (val) => {
+    const id = currentGwId();
+    if (isPrimaryGw()) setProxyStatus(val);
+    else statusSignalFor(id)[1](val);
+  };
   const sessionId = () => {
     try { return typeof getSessionId === "function" ? getSessionId() : null; } catch { return null; }
   };
@@ -265,6 +312,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-range:hover, .prism-usage-panel .prism-range[aria-pressed="true"] { color:inherit; }
     .prism-usage-panel :is(button,input,select):focus-visible { outline:2px solid var(--border-focus,currentColor); outline-offset:1px; }
     .prism-usage-panel .prism-key-heading { display:flex; align-items:center; gap:6px; padding:5px 4px; text-align:start; font-weight:600; }
+    .prism-usage-panel .prism-gateways { display:flex; align-items:center; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--border-weak-base,rgba(127,127,127,.18)); padding-bottom:6px; }
+    .prism-usage-panel .prism-gw-tab { font:inherit; color:var(--text-weak,inherit); background:transparent; border:1px solid transparent; border-radius:5px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
+    .prism-usage-panel .prism-gw-tab:hover { color:inherit; background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
+    .prism-usage-panel .prism-gw-tab[aria-selected="true"] { color:inherit; font-weight:600; border-color:var(--border-weak-base,rgba(127,127,127,.28)); background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
+    .prism-usage-panel .prism-autorouter { font-size:11px; padding:6px 8px; border:1px solid var(--border-weak-base,rgba(127,127,127,.18)); border-radius:6px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -276,6 +328,57 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     }));
     return slot;
   }
+
+  // ---- gateway tabs (auto-shown when >1 gateway is configured) ------------
+  const gwBar = document.createElement("div");
+  gwBar.className = "prism-gateways";
+  gwBar.setAttribute("role", "tablist");
+  gwBar.setAttribute("aria-label", "Configured providers");
+  gwBar.hidden = true;
+  root.appendChild(gwBar);
+  let gwBarSig = "";
+  createEffect(() => {
+    const list = knownGateways();
+    const cur = currentGwId() || list[0]?.id || null;
+    const sig = JSON.stringify([list.map((g) => [g.id, g.label]), cur]);
+    if (sig === gwBarSig) return;
+    gwBarSig = sig;
+    if (list.length <= 1) {
+      gwBar.hidden = true;
+      gwBar.textContent = "";
+      return;
+    }
+    gwBar.hidden = false;
+    gwBar.textContent = "";
+    for (const g of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.role = "tab";
+      btn.className = "prism-gw-tab";
+      btn.textContent = g.label || g.id;
+      btn.setAttribute("aria-selected", String(g.id === cur));
+      btn.title = `${g.label || g.id} (${g.routePrefix || "/v1"} -> ${g.upstream || ""})`;
+      btn.onclick = () => {
+        if (g.id === cur) return;
+        setActiveGw(g.id);
+        heading.textContent = g.label || g.id;
+        // Load cached snapshot for the newly selected gateway right away
+        const c = cacheForActive();
+        data = c.data;
+        sessions = c.sessions;
+        keys = c.keys;
+        pins = c.pins;
+        slots = c.slots;
+        overflowActive = c.overflowActive;
+        keySig = "";
+        renderSessions();
+        renderKeys();
+        paint();
+        void refresh(true);
+      };
+      gwBar.appendChild(btn);
+    }
+  });
 
   // ---- header -------------------------------------------------------------
   const head = document.createElement("div");
@@ -321,10 +424,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const waitLabels = {
     "session-budget": "Saving room for sessions",
     "rpm-pacing": "Spacing requests · RPM", "tpm-pacing": "Spacing requests · TPM",
-    "rpm-limit": "Waiting for RPM", "tpm-limit": "Waiting for TPM", upstream: "Upstream cooldown",
+    "rpm-limit": "Waiting for RPM", "tpm-limit": "Waiting for TPM",
+    "tpd-limit": "Waiting for daily token budget", upstream: "Upstream cooldown",
   };
   createEffect(() => {
-    const status = proxyStatus();
+    const status = activeStatus();
     const threshold = status?.globalLimits?.paceStartPercent;
     if (threshold == null) {
       pacing.textContent = "Pacing unavailable";
@@ -342,11 +446,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         const { reason, releaseAmount, remainingMs } = state.wait;
         if (elapsed >= remainingMs) return `${key}Rechecking capacity…`;
         const seconds = `${(Math.ceil((remainingMs - elapsed) / 100) / 10).toFixed(1)}s`;
-        const unit = reason.startsWith("tpm") || reason === "session-budget" ? "tokens" : releaseAmount === 1 ? "slot" : "slots";
+        const unit = reason.startsWith("tpm") || reason.startsWith("tpd") || reason === "session-budget" ? "tokens" : releaseAmount === 1 ? "slot" : "slots";
         const detail = releaseAmount > 0 ? `${fmt(releaseAmount)} ${unit} free in ${seconds}` : seconds;
         return `${key}${waitLabels[reason] || "Waiting"} · ${detail}`;
       });
-      const off = threshold >= 100 || (status.globalLimits.requests === "off" && status.globalLimits.tokens === "off");
+      const off = threshold >= 100 || (status.globalLimits.requests === "off" && status.globalLimits.tokens === "off" && (status.globalLimits.tokensPerDay || "off") === "off");
       pacing.textContent = waits.length ? waits[0] + (waits.length > 1 ? ` (+${waits.length - 1})` : "") : off ? "Pacing off" : "No pacing delay";
       pacing.title = waits.length ? waits.join("\n") : off ? "Adaptive pacing is disabled" : `Adaptive pacing starts above ${threshold}% of a key’s RPM or TPM limit`;
     }
@@ -480,7 +584,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   });
   const rateRows = new Map();
   createEffect(() => {
-    const status = proxyStatus();
+    const status = activeStatus();
     if (!status?.globalLimits || !status.global) {
       rates.textContent = "Live counters unavailable";
       rateRows.clear();
@@ -488,12 +592,22 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     }
     const count = Math.max(1, status.keys || 1);
     const visible = new Set();
+    const specs = [
+      ["RPM", "requests", "used", /^(\d+)\/([\d.]+)s$/, "seconds"],
+      ["TPM", "tokens", "tokensUsed", /^(\d+)\/([\d.]+)s$/, "seconds"],
+    ];
+    if (status.globalLimits.tokensPerDay && status.globalLimits.tokensPerDay !== "off") {
+      specs.push(["Tokens / day", "tokensPerDay", "dayTokensUsed", /^(\d+)\/([\d.]+)h$/, "hours"]);
+    }
     for (let slot = 1; slot <= count; slot++) {
       if (keyView() !== "all" && keyView() !== String(slot)) continue;
       const snapshot = status.global[`global|${slot}`] ?? (count === 1 ? status.global.global : undefined);
-      for (const [name, kind, field] of [["RPM", "requests", "used"], ["TPM", "tokens", "tokensUsed"]]) {
-        const limit = /^(\d+)\/([\d.]+)s$/.exec(status.globalLimits[kind]);
-        const label = limit && Number(limit[2]) !== 60 ? `${kind} / ${limit[2]}s` : name;
+      for (const [name, kind, field, re, unitWord] of specs) {
+        const rawSpec = String(status.globalLimits[kind] || "");
+        const limit = re.exec(rawSpec);
+        const label = kind === "tokensPerDay"
+          ? (limit && Number(limit[2]) !== 24 ? `Tokens / ${limit[2]}h` : name)
+          : (limit && Number(limit[2]) !== 60 ? `${kind} / ${limit[2]}s` : name);
         const title = count > 1 ? `Key ${slot} · ${label}` : label;
         visible.add(title);
         if (!rateRows.has(title)) {
@@ -514,15 +628,15 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         track.hidden = !limit;
         if (!limit) {
           row.removeAttribute("title");
-          value.textContent = status.globalLimits[kind] === "off" ? "Off" : "Unavailable";
+          value.textContent = rawSpec === "off" ? "Off" : "Unavailable";
           continue;
         }
         const cap = Number(limit[1]) / count;
         const used = snapshot?.[field] ?? 0;
         meter.max = cap;
         meter.value = used;
-        track.style.setProperty("--rate-fill", meter.value / meter.max);
-        row.title = `${used.toLocaleString()} of ${cap.toLocaleString()} ${kind} in the last ${limit[2]} seconds`;
+        track.style.setProperty("--rate-fill", Math.min(1, meter.value / meter.max));
+        row.title = `${used.toLocaleString()} of ${cap.toLocaleString()} ${kind === "tokensPerDay" ? "tokens" : kind} in the last ${limit[2]} ${unitWord}`;
         meter.setAttribute("aria-valuetext", row.title);
         value.textContent = `${fmt(used)} / ${fmt(cap)}`;
       }
@@ -531,6 +645,39 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (rates.childNodes.length !== rows.length || rows.some((row, i) => rates.children[i] !== row)) {
       rates.replaceChildren(...rows);
       for (const title of rateRows.keys()) if (!visible.has(title)) rateRows.delete(title);
+    }
+  });
+
+  // ---- auto router status (shown when gateway configures models.auto) -----
+  const autoRouterBox = document.createElement("div");
+  autoRouterBox.className = "prism-autorouter";
+  autoRouterBox.hidden = true;
+  root.appendChild(autoRouterBox);
+  createEffect(() => {
+    const ar = activeStatus()?.autoRouter;
+    if (!ar || !ar.active) {
+      autoRouterBox.hidden = true;
+      autoRouterBox.textContent = "";
+      return;
+    }
+    autoRouterBox.hidden = false;
+    autoRouterBox.textContent = "";
+    const label = document.createElement("strong");
+    label.textContent = `Auto router (${ar.id || "auto"}):`;
+    const activeSpan = document.createElement("span");
+    activeSpan.textContent = `using ${displayModel(ar.active)}`;
+    autoRouterBox.append(label, activeSpan);
+    if (ar.reason) {
+      const reasonSpan = document.createElement("span");
+      reasonSpan.style.opacity = ".75";
+      reasonSpan.textContent = `(${ar.reason})`;
+      autoRouterBox.appendChild(reasonSpan);
+    }
+    if (Array.isArray(ar.candidates) && ar.candidates.length) {
+      autoRouterBox.title = ar.candidates.map((c) => {
+        const st = c.healthy ? "healthy" : `cooldown ${Math.ceil((c.cooldownRemainingMs || 0) / 1000)}s`;
+        return `${c.model} · weight ${c.weight} · ${st}`;
+      }).join("\n");
     }
   });
 
@@ -663,7 +810,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- sessions ------------------------------------------------------------
   // Who is using which key right now. One session is glued to one key, so this is
   // also the answer to "which key is busy".
-  let sessions = panelCache.sessions;
+  let sessions = cacheForActive().sessions;
   const sessionsBox = document.createElement("div");
   sessionsBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
   const sessionsHead = document.createElement("div");
@@ -685,7 +832,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   root.insertBefore(errorsBox, footer);
   let errorsSignature;
   createEffect(() => {
-    const errors = proxyStatus()?.recentErrors || [];
+    const errors = activeStatus()?.recentErrors || [];
     const signature = JSON.stringify(errors);
     if (signature === errorsSignature) return;
     errorsSignature = signature;
@@ -1018,7 +1165,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     waiting.style.cssText = "opacity:.6";
     pingOut.appendChild(waiting);
     try {
-      const j = await panel.ping({});
+      const j = await panel.ping(currentGwId() ? { gateway: currentGwId() } : {});
       pingOut.textContent = "";
       const results = j.results || [];
       if (!results.length) {
@@ -1076,9 +1223,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- keys ---------------------------------------------------------------
   // The gateway meters each key separately, so a second key is a second set of
   // per-model windows. Stored next to the plugin, never in opencode.json.
-  let keys = panelCache.keys;
-  let pins = panelCache.pins;
-  const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
+  let keys = cacheForActive().keys;
+  let pins = cacheForActive().pins;
+  const keysUrlForActive = () => {
+    const base = endpoint.replace(/\/usage\/?$/, "");
+    const gw = currentGwId();
+    return gw && !isPrimaryGw() ? `${base}/gw/${encodeURIComponent(gw)}/keys` : `${base}/keys`;
+  };
   const keyBox = document.createElement("div");
   keyBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
 
@@ -1182,7 +1333,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           return;
         }
         try {
-          const r = await fetch(`${keysUrl}/reveal?slot=${i}`, { cache: "no-store" });
+          const r = await fetch(`${keysUrlForActive()}/reveal?slot=${i}`, { cache: "no-store" });
           const j = await r.json();
           if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
           input.type = "text";
@@ -1282,14 +1433,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // key list, pins, and the note.
   async function saveKeys(payload) {
     try {
-      const j = await panel.keysUpdate(payload);
+      const reqPayload = currentGwId() && !isPrimaryGw() ? { ...payload, gateway: currentGwId() } : payload;
+      const j = await panel.keysUpdate(reqPayload);
+      const cache = cacheForActive();
       keys = j.keys || [];
       pins = j.pins || {};
-      panelCache.keys = keys;
-      panelCache.pins = pins;
+      cache.keys = keys;
+      cache.pins = pins;
       keySig = JSON.stringify([keys, pins, sessionId()]);
       renderKeys();
-      keyNote.textContent = "saved to keys.json - each session sticks to one key";
+      const fileLabel = j.file ? j.file.split(/[\\/]/).pop() : "keys.json";
+      keyNote.textContent = `saved to ${fileLabel} - each session sticks to one key`;
     } catch (e) {
       keyNote.textContent = "key update failed: " + ((e && e.message) || "unreachable");
     }
@@ -1297,12 +1451,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   renderKeys();
 
-  let data = panelCache.data;
+  let data = cacheForActive().data;
   let error = null;
   // Live slot usage per model: used requests in the current window vs the cap.
-  let slots = panelCache.slots;
+  let slots = cacheForActive().slots;
   // model -> { count, from[] } for overflow traffic in flight (from /status).
-  let overflowActive = panelCache.overflowActive;
+  let overflowActive = cacheForActive().overflowActive;
 
   function slotCell(el, name) {
     const s = slots[name];
@@ -1479,36 +1633,41 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (Date.now() >= catalogDue) void syncCatalog();
     inFlight = true;
     setRefreshing(true);
+    const gwId = currentGwId();
+    const gwArg = gwId && !isPrimaryGw() ? { gateway: gwId } : {};
+    const cache = cacheForActive();
     try {
-      // Reuse the live `proxyStatus()` signal if it was just fetched instead
-      // of issuing a duplicate `panel.status()` RPC on every refresh.
-      const liveStatus = proxyStatus();
+      // Reuse the live primary `proxyStatus()` signal if it was just fetched;
+      // for secondary gateways (or when not yet populated) fetch live status.
+      const liveStatus = isPrimaryGw() ? activeStatus() : null;
       const [usageResult, keysResult, statusResult, limitsResult] = await Promise.allSettled([
-        panel.usage({}),
-        panel.keysList({}),
-        liveStatus ? Promise.resolve(liveStatus) : panel.status({}),
+        panel.usage(gwArg),
+        panel.keysList(gwArg),
+        liveStatus ? Promise.resolve(liveStatus) : panel.status(gwArg),
         panel.limits({}),
       ]);
+      // Discard stale responses if the user switched gateway tabs while in flight.
+      if (currentGwId() !== gwId) return;
       if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
       data = usageResult.value;
-      panelCache.data = data;
+      cache.data = data;
       error = null;
       if (limitsResult?.status === "fulfilled") setPlanLimits(limitsResult.value);
       if (keysResult.status === "fulfilled") {
         const kj = keysResult.value;
         if (Array.isArray(kj.sessions)) {
           sessions = kj.sessions;
-          panelCache.sessions = sessions;
+          cache.sessions = sessions;
           renderSessions();
         }
         if (Array.isArray(kj.keys)) {
           keys = kj.keys;
           pins = kj.pins || {};
-          panelCache.keys = keys;
-          panelCache.pins = pins;
+          cache.keys = keys;
+          cache.pins = pins;
           // Re-render only when something the rows show has changed, so an open
           // Edit is not rebuilt by the 5-second poll.
-          const sig = JSON.stringify([keys, pins, sessionId()]);
+          const sig = JSON.stringify([keys, pins, sessionId(), gwId]);
           if (sig !== keySig) {
             keySig = sig;
             renderKeys();
@@ -1522,6 +1681,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       overflowActive = {};
       if (statusResult.status === "fulfilled") {
         const s = statusResult.value;
+        setActiveStatus(s);
+        if (Array.isArray(s.gateways) && s.gateways.length) setKnownGateways(s.gateways);
         overflowActive = (s.overflow && s.overflow.active) || {};
         for (const [name, v] of Object.entries(s.models || {})) {
           slots[name] = { used: v.used || 0, max: v.max || 0, tokensUsed: v.tokensUsed || 0, tokenMax: v.tokenMax || 0 };
@@ -1539,8 +1700,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         for (const [name, v] of Object.entries(slots)) {
           if (!v.tokenMax) v.tokenMax = tokenCap(name);
         }
-        panelCache.slots = slots;
-        panelCache.overflowActive = overflowActive;
+        cache.slots = slots;
+        cache.overflowActive = overflowActive;
       }
     } catch (e) {
       error = (e && e.message) || "unreachable";
@@ -1571,21 +1732,52 @@ module.exports = {
       // proxy is local or on another machine.
       const endpoint = (ctx.options && ctx.options.usageEndpoint) || "http://127.0.0.1:17334/usage";
       const refreshMs = Math.max(1000, Number(ctx.options && ctx.options.refreshMs) || 5000);
+      const baseOrigin = endpoint.replace(/\/usage\/?$/, "");
+      const configuredGateways = Array.isArray(ctx.options?.gateways)
+        ? ctx.options.gateways.filter((g) => g && typeof g.id === "string" && g.id.trim())
+        : [];
+      if (configuredGateways.length) {
+        setKnownGateways(configuredGateways.map((g, i) => ({
+          id: g.id.trim(),
+          label: (typeof g.label === "string" && g.label.trim()) ? g.label.trim() : g.id.trim(),
+          primary: i === 0,
+          upstream: g.upstream || "",
+          routePrefix: i === 0 ? "/v1" : `/gw/${g.id.trim()}/v1`,
+        })));
+      }
       const key = `${ctx.id}:usage`;
       const owner = crypto.randomUUID();
       const control = (action,session) => ctx.client.rpc(schedulingRpc).control({action,session,owner});
-      const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
-      const limitsUrl = endpoint.replace(/\/usage\/?$/, "/limits");
-      const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
-      const pingUrl = endpoint.replace(/\/usage\/?$/, "/ping");
+      const gwUrl = (route, gwId) => {
+        if (!gwId) return `${baseOrigin}${route}`;
+        const list = knownGateways();
+        if (list.length && list[0].id === gwId) return `${baseOrigin}${route}`;
+        return `${baseOrigin}/gw/${encodeURIComponent(gwId)}${route}`;
+      };
       const panel = {
-        usage: () => ctx.client.rpc(panelRpc).usage({}).catch(() => httpJson(endpoint)),
-        status: () => ctx.client.rpc(panelRpc).status({}).catch(() => httpJson(statusUrl)),
-        limits: () => ctx.client.rpc(panelRpc).limits({}).catch(() => httpJson(limitsUrl)),
-        keysList: () => ctx.client.rpc(panelRpc).keysList({}).catch(() => httpJson(keysUrl)),
-        keysUpdate: (payload) => ctx.client.rpc(panelRpc).keysUpdate(payload || {})
-          .catch(() => httpJson(keysUrl, { method: "POST", body: JSON.stringify(payload || {}) })),
-        ping: (input) => ctx.client.rpc(panelRpc).ping(input || {}).catch(() => httpJson(pingUrl, { method: "POST" })),
+        usage: (input) => {
+          const arg = input && input.gateway ? { gateway: input.gateway } : {};
+          return ctx.client.rpc(panelRpc).usage(arg).catch(() => httpJson(gwUrl("/usage", arg.gateway)));
+        },
+        status: (input) => {
+          const arg = input && input.gateway ? { gateway: input.gateway } : {};
+          return ctx.client.rpc(panelRpc).status(arg).catch(() => httpJson(gwUrl("/status", arg.gateway)));
+        },
+        limits: () => ctx.client.rpc(panelRpc).limits({}).catch(() => httpJson(gwUrl("/limits"))),
+        keysList: (input) => {
+          const arg = input && input.gateway ? { gateway: input.gateway } : {};
+          return ctx.client.rpc(panelRpc).keysList(arg).catch(() => httpJson(gwUrl("/keys", arg.gateway)));
+        },
+        keysUpdate: (payload) => {
+          const body = payload || {};
+          return ctx.client.rpc(panelRpc).keysUpdate(body)
+            .catch(() => httpJson(gwUrl("/keys", body.gateway), { method: "POST", body: JSON.stringify(body) }));
+        },
+        ping: (input) => {
+          const body = input || {};
+          return ctx.client.rpc(panelRpc).ping(body)
+            .catch(() => httpJson(gwUrl("/ping", body.gateway), { method: "POST", body: JSON.stringify(body) }));
+        },
       };
       let lastFocus, renewed = 0;
       function publishFocus() {
@@ -1608,7 +1800,9 @@ module.exports = {
         if (statusInFlight) return;
         statusInFlight = true;
         try {
-          setProxyStatus(await panel.status());
+          const st = await panel.status({});
+          setProxyStatus(st);
+          if (Array.isArray(st?.gateways) && st.gateways.length) setKnownGateways(st.gateways);
         } catch {
           setProxyStatus(null);
         } finally {
@@ -1617,19 +1811,27 @@ module.exports = {
       }, 1000);
 
       const providers = Registry.define("prism.working-providers");
-      ctx.add(providers, {
-        id: "prism",
-        show: (input) => {
-          const retry = proxyStatus()?.sessions?.[input.session.id];
-          if (!retry) return undefined;
-          return {
-            label: `Retrying · HTTP ${retry.status}`,
-            icon: "status",
-            tone: "warning",
-            title: `${retry.model || "Request"} · HTTP ${retry.status} · retry ${retry.retries}`,
-          };
-        },
-      });
+      const registerWorkingProvider = (providerId, readStatus) => {
+        ctx.add(providers, {
+          id: providerId,
+          show: (input) => {
+            const retry = readStatus()?.sessions?.[input.session.id];
+            if (!retry) return undefined;
+            return {
+              label: `Retrying · HTTP ${retry.status}`,
+              icon: "status",
+              tone: "warning",
+              title: `${retry.model || "Request"} · HTTP ${retry.status} · retry ${retry.retries}`,
+            };
+          },
+        });
+      };
+      registerWorkingProvider("prism", proxyStatus);
+      for (let i = 0; i < configuredGateways.length; i++) {
+        const gid = configuredGateways[i].id.trim();
+        if (gid === "prism") continue;
+        registerWorkingProvider(gid, i === 0 ? proxyStatus : statusSignalFor(gid)[0]);
+      }
 
       const working = {
         show(input) {
@@ -1641,46 +1843,87 @@ module.exports = {
       ctx.provide(Contract.define("prism.working"), working);
       ctx.add(ComposerPill, { id: "working", order: 5, show: working.show });
 
-      const tab = {
+      const primaryTitle = () => {
+        const list = knownGateways();
+        return list.length > 0 && list[0].label ? list[0].label : ctx.t("title");
+      };
+      const primaryTab = {
         id: "usage",
-        get title() { return ctx.t("title"); },
+        get title() { return primaryTitle(); },
         closable: "compact",
         fallback: true,
       };
-
-      const open = () => {
-        const session = ctx.sessions.current();
-        if (session) ctx.layout.open(key, session);
+      // Stable PanelTab objects per secondary gateway id so Solid/host never
+      // remounts tab triggers unnecessarily.
+      const secondaryTabs = new Map();
+      const tabForGateway = (gwId, fallbackLabel) => {
+        const tabId = `usage:${gwId}`;
+        let t = secondaryTabs.get(tabId);
+        if (!t) {
+          t = {
+            id: tabId,
+            get title() {
+              const found = knownGateways().find((g) => g.id === gwId);
+              return (found && found.label) || fallbackLabel || gwId;
+            },
+            closable: "compact",
+          };
+          secondaryTabs.set(tabId, t);
+        }
+        return t;
       };
+
+      const openTab = (tabKey) => {
+        const session = ctx.sessions.current();
+        if (session) ctx.layout.open(tabKey, session);
+      };
+      const open = () => openTab(key);
 
       ctx.add(Panel, {
         id: "usage",
         region: "side",
         width: "narrow",
         mobile: {
-          get title() { return ctx.t("title"); },
+          get title() { return primaryTitle(); },
           order: 40,
           kind: "menu",
           icon: "status",
           cached: true,
         },
-        list: (input) => (input.open.includes("usage") ? [tab] : []),
-        render: () => buildPanel(ctx.ui, endpoint, refreshMs, ctx.t("heading"), () => {
-          const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
-          return s && s.id ? s.id : null;
-        }, (id) => {
-          // The title comes from the app's own session data, which knows every
-          // session the server has, not just the one on screen.
-          const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
-          const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
-          return info;
-        }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel),
+        list: (input) => {
+          const out = [];
+          if (input.open.includes("usage")) out.push(primaryTab);
+          for (const openId of input.open) {
+            if (!openId.startsWith("usage:")) continue;
+            const gwId = openId.slice("usage:".length);
+            if (gwId) out.push(tabForGateway(gwId));
+          }
+          return out;
+        },
+        render: (props) => {
+          const tabId = props && props.tab && props.tab.id ? props.tab.id : "usage";
+          const gwId = tabId.startsWith("usage:") ? tabId.slice("usage:".length) : (knownGateways()[0]?.id || null);
+          const isPrimary = !tabId.startsWith("usage:");
+          const label = isPrimary
+            ? ctx.t("heading")
+            : ((knownGateways().find((g) => g.id === gwId)?.label) || gwId);
+          return buildPanel(ctx.ui, endpoint, refreshMs, label, () => {
+            const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
+            return s && s.id ? s.id : null;
+          }, (id) => {
+            // The title comes from the app's own session data, which knows every
+            // session the server has, not just the one on screen.
+            const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
+            const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
+            return info;
+          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary });
+        },
       });
 
       ctx.add(MenuItem, () => ({
         menu: "session.panel",
         id: "usage",
-        title: ctx.t("title"),
+        title: primaryTitle(),
         icon: "status",
         description: "tokens · cost · tps",
         run: open,
@@ -1688,10 +1931,34 @@ module.exports = {
 
       ctx.add(Command, () => ({
         id: "usage",
-        title: ctx.t("title"),
+        title: primaryTitle(),
         section: "navigation",
         run: open,
       }));
+
+      // Auto-register a dedicated side-panel MenuItem + Command for every
+      // additional configured gateway so each provider gets its own tab.
+      for (const gw of configuredGateways.slice(1)) {
+        const gid = gw.id.trim();
+        const glabel = (typeof gw.label === "string" && gw.label.trim()) ? gw.label.trim() : gid;
+        const tabId = `usage:${gid}`;
+        const tabKey = `${ctx.id}:${tabId}`;
+        tabForGateway(gid, glabel);
+        ctx.add(MenuItem, () => ({
+          menu: "session.panel",
+          id: tabId,
+          title: glabel,
+          icon: "status",
+          description: "tokens · cost · limits",
+          run: () => openTab(tabKey),
+        }));
+        ctx.add(Command, () => ({
+          id: tabId,
+          title: glabel,
+          section: "navigation",
+          run: () => openTab(tabKey),
+        }));
+      }
 
       return () => {
         clearInterval(statusTimer);
