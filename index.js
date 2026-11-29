@@ -800,6 +800,20 @@ function applyPrimaryGatewayLimits(gateway, explicit = false) {
   log(`gateway "${gateway.id}": limits overridden (rpm=${rpm || (explicit ? "off" : "env")}, tpm=${tpm || (explicit ? "off" : "env")}, tokensPerDay=${tokensPerDay || "off"})`);
 }
 
+// Snapshot of the primary gateway's actually-effective limits (not the raw
+// config that produced them), used to decide whether applying a new config
+// genuinely changed anything. Comparing against this - instead of the raw
+// `gateways[0].limits` input - is what lets a no-op save (e.g. opening the
+// Configure dialog and clicking Save without changing RPM/TPM) leave the
+// live `globalLimiters` (and the real request/token counts already recorded
+// in their sliding windows this minute) untouched. Clearing them on every
+// save, even a no-op one, would silently reset the "used" count the panel
+// shows back to 0 without changing the cap - indistinguishable from "my
+// limits got reset" even though the configured values never moved.
+function effectiveGlobalLimitsSig() {
+  return JSON.stringify([GLOBAL_LIMIT, GLOBAL_TOKEN_LIMIT, GLOBAL_DAY_LIMIT]);
+}
+
 // Forecast one rolling window with no further admissions. A reservation must
 // fit the hard cap AND either fit the soft budget or finish its pacing gap.
 function rollingWait(now, projected, cap, softCap, gapEnd, entries, windowMs, unit) {
@@ -1247,10 +1261,9 @@ function saveGatewayConfig(input) {
   gatewayState.deletedIds.delete(norm.id);
 
   if (isPrimary) {
+    const beforeSig = effectiveGlobalLimitsSig();
     applyPrimaryGatewayLimits(norm, true);
-    const limSig = JSON.stringify(norm.limits);
-    if (gatewayState.primaryLimitSig !== limSig) globalLimiters.clear();
-    gatewayState.primaryLimitSig = limSig;
+    if (effectiveGlobalLimitsSig() !== beforeSig) globalLimiters.clear();
     gatewayState.primaryId = norm.id;
     gatewayState.autoRouter = rt.autoRouter;
     gatewayState.autoRouterAlias = rt.autoRouterAlias;
@@ -1432,12 +1445,9 @@ function setupGateways(options) {
     const rt = makeGatewayRuntime(cfg, isPrimary, prev);
     nextRuntimes.set(cfg.id, rt);
     if (isPrimary) {
+      const beforeSig = effectiveGlobalLimitsSig();
       applyPrimaryGatewayLimits(cfg, gatewayState.savedConfigs.has(cfg.id));
-      const limSig = JSON.stringify(cfg.limits);
-      if (gatewayState.primaryLimitSig && gatewayState.primaryLimitSig !== limSig) {
-        globalLimiters.clear();
-      }
-      gatewayState.primaryLimitSig = limSig;
+      if (effectiveGlobalLimitsSig() !== beforeSig) globalLimiters.clear();
       gatewayState.primaryId = cfg.id;
       gatewayState.autoRouter = rt.autoRouter;
       gatewayState.autoRouterAlias = rt.autoRouterAlias;

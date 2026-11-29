@@ -334,6 +334,73 @@ test("auto-router prefers highest weight, fails over mid-request on 503, enters 
   assert.equal(st2.autoRouter.reason, null);
 });
 
+test("saving the primary gateway's config with unchanged effective limits does not reset live RPM/TPM usage counters", async (t) => {
+  const up = await startFakeUpstream(t, (req, res, json) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      id: "cmpl-noop-save",
+      choices: [{ message: { role: "assistant", content: "ok" } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    }));
+  });
+
+  const { baseUrl, impl } = await loadMultiGatewayProxy(t, {
+    gateways: [{ id: "prism", label: "Prism", upstream: up, keys: ["sk-noop-save"], limits: { rpm: 30, tpm: 1000000 } }],
+  });
+
+  // Send one real request so the live global limiter accumulates real usage
+  // (the exact scenario the Desktop panel's "Live rate limits" meter reads).
+  const r1 = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "some-model", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(r1.status, 200);
+
+  const before = await impl.status({});
+  assert.equal(before.global["global|1"].used, 1, "one real request should be recorded as used=1");
+
+  // This mirrors exactly what the Desktop "Configure provider" dialog sends
+  // when the user opens it (pre-filled from the gateway's own current
+  // effective rpm/tpm) and clicks "Save changes" without touching them.
+  const saved = await impl.gatewaySave({
+    id: "prism",
+    label: "Prism",
+    upstream: up,
+    protocol: "openai-responses",
+    limits: { rpm: 30, tpm: 1000000, tokensPerDay: null },
+  });
+  assert.equal(saved.ok, true);
+
+  const afterNoopSave = await impl.status({});
+  assert.equal(afterNoopSave.global["global|1"].used, 1,
+    "a no-op save (same effective rpm/tpm) must NOT reset the live used-request counter");
+  assert.equal(afterNoopSave.globalLimits.requests, "30/60s");
+  assert.equal(afterNoopSave.globalLimits.tokens, "1000000/60s");
+
+  // An actual limit change still correctly rebuilds the limiter (old usage
+  // history does not carry over to the new cap).
+  const changed = await impl.gatewaySave({
+    id: "prism",
+    label: "Prism",
+    upstream: up,
+    protocol: "openai-responses",
+    limits: { rpm: 15, tpm: 1000000, tokensPerDay: null },
+  });
+  assert.equal(changed.ok, true);
+  // The old limiter object (and its usage history) was discarded; the map is
+  // empty until the next request lazily recreates it under the new cap.
+  const r2 = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "some-model", messages: [{ role: "user", content: "hi again" }] }),
+  });
+  assert.equal(r2.status, 200);
+  const afterRealChange = await impl.status({});
+  assert.equal(afterRealChange.globalLimits.requests, "15/60s", "an actual limit change must apply");
+  assert.equal(afterRealChange.global["global|1"].used, 1, "a real limit change legitimately rebuilds the limiter (old usage history is gone)");
+});
+
 test("UI gatewaySave/gatewayModels/gatewayDelete creates live provider, registers in OpenCode, discovers models, and deletes cleanly", async (t) => {
   const up1 = await startFakeUpstream(t, (req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
