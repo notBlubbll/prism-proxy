@@ -6,7 +6,7 @@ const rootChat = new Map([
   ...["claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-5"].map(id => [id, MESSAGES]),
   ...["deepseek-v4-flash", "deepseek-v4-pro", "Kimi-K2.6", "Kimi-K2.7-Code", "grok-4.7"].map(id => [id, CHAT]),
   ...["fas/deepseek-v4.1-flash-1017", "fas/glm-5.2", "fas/glm-5.3-flash", "fas/qwen-3.8-27b-uncensored",
-    "prism/auto", "prism/auto-human", "prism/caveman"].map(id => [id, CHAT]),
+    "prism/auto", "prism/auto-human", "prism/auto-jb", "prism/caveman"].map(id => [id, CHAT]),
 ]);
 
 function chatCatalog(entries) {

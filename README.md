@@ -53,7 +53,7 @@ and the following IDs to `/v1` on the same PrismRouter host:
 | Local endpoint | Root model IDs |
 | --- | --- |
 | `/v1/messages` | `claude-opus-4-5`, `claude-sonnet-4-6`, `claude-sonnet-5` |
-| `/v1/chat/completions` | `deepseek-v4-flash`, `deepseek-v4-pro`, `Kimi-K2.6`, `Kimi-K2.7-Code`, `grok-4.7`, `fas/deepseek-v4.1-flash-1017`, `fas/glm-5.2`, `fas/glm-5.3-flash`, `fas/qwen-3.8-27b-uncensored`, `prism/auto`, `prism/auto-human`, `prism/caveman` |
+| `/v1/chat/completions` | `deepseek-v4-flash`, `deepseek-v4-pro`, `Kimi-K2.6`, `Kimi-K2.7-Code`, `grok-4.7`, `fas/deepseek-v4.1-flash-1017`, `fas/glm-5.2`, `fas/glm-5.3-flash`, `fas/qwen-3.8-27b-uncensored`, `prism/auto`, `prism/auto-human`, `prism/auto-jb`, `prism/caveman` |
 | `/v1/images/generations`, `/v1/images/edits` | `gpt-image-2` |
 
 `GET /v1/models` also includes these root IDs when the key's root catalog lists
