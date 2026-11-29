@@ -24,6 +24,12 @@
 
 const ID_RE = /^[a-z][a-z0-9_-]{0,63}$/i;
 
+export const PROTOCOL_PACKAGES = {
+  "openai-compatible": "@opencode/ai/providers/openai-compatible",
+  "openai-responses": "@opencode/ai/providers/openai-compatible/responses",
+  "anthropic-compatible": "@opencode/ai/providers/anthropic-compatible",
+};
+
 function fail(index, message) {
   const where = index == null ? "" : ` (gateways[${index}])`;
   throw new Error(`invalid gateway config${where}: ${message}`);
@@ -108,13 +114,26 @@ export function normalizeGateway(raw, index) {
   if (raw.keys != null && !(Array.isArray(raw.keys) && raw.keys.every((k) => typeof k === "string"))) {
     fail(index, '"keys" must be an array of strings');
   }
+  const protocol = raw.protocol == null ? "openai-compatible" : String(raw.protocol).trim();
+  if (!Object.prototype.hasOwnProperty.call(PROTOCOL_PACKAGES, protocol)) {
+    fail(index, `"protocol" must be one of: ${Object.keys(PROTOCOL_PACKAGES).join(", ")}`);
+  }
+  let modelList = [];
+  if (raw.modelList != null) {
+    if (!Array.isArray(raw.modelList) || !raw.modelList.every((m) => typeof m === "string")) {
+      fail(index, '"modelList" must be an array of model ID strings');
+    }
+    modelList = [...new Set(raw.modelList.map((m) => m.trim()).filter(Boolean))];
+  }
   return {
     id: raw.id,
     label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : raw.id,
     upstream: raw.upstream.trim(),
+    protocol,
     keysFile: raw.keysFile || null,
     keys: Array.isArray(raw.keys) ? raw.keys.map((k) => String(k).trim()).filter(Boolean) : null,
     limits: normalizeLimits(raw.limits, index),
+    modelList,
     models: normalizeModels(raw.models, index),
   };
 }

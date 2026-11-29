@@ -1,8 +1,12 @@
 node_modules/
 keys.json
+keys.*.json
+gateways.json
 .env
 .env.*
 .prism-proxy.log
 .prism-usage.json
 .prism-usage.jsonl
+.prism-usage.*.json
+.prism-usage.*.jsonl
 *.log

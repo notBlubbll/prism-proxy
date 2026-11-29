@@ -41,7 +41,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import usagePlugin from "./server/usage.js";
-import { normalizeGatewayList } from "./server/gateway-config.js";
+import { normalizeGateway, normalizeGatewayList } from "./server/gateway-config.js";
 import { AutoRouter } from "./server/auto-router.js";
 const policyModule = new URL('./queue-policy.mjs', import.meta.url);
 if (globalThis.__prismHotReloading) policyModule.searchParams.set('reload', Date.now());
@@ -788,13 +788,16 @@ const GLOBAL_PACE_START = Number.isFinite(pacePercent) && pacePercent >= 0 && pa
 // already-created limiter). No-op when `gateways` is absent/empty, which
 // keeps the plugin's documented backward-compatible default: unchanged env-
 // var-only behavior when the option is not set at all.
-function applyPrimaryGatewayLimits(gateway) {
+function applyPrimaryGatewayLimits(gateway, explicit = false) {
   if (!gateway) return;
   const { rpm, tpm, tokensPerDay, dayWindowMs } = gateway.limits;
   if (rpm > 0) GLOBAL_LIMIT = { max: rpm, windowMs: 60000 };
+  else if (explicit) GLOBAL_LIMIT = null;
   if (tpm > 0) GLOBAL_TOKEN_LIMIT = { max: tpm, windowMs: 60000 };
+  else if (explicit) GLOBAL_TOKEN_LIMIT = null;
   if (tokensPerDay > 0) GLOBAL_DAY_LIMIT = { max: tokensPerDay, windowMs: dayWindowMs || 24 * 60 * 60 * 1000 };
-  log(`gateway "${gateway.id}": limits overridden from plugin options (rpm=${rpm || "env"}, tpm=${tpm || "env"}, tokensPerDay=${tokensPerDay || "off"})`);
+  else if (explicit) GLOBAL_DAY_LIMIT = null;
+  log(`gateway "${gateway.id}": limits overridden (rpm=${rpm || (explicit ? "off" : "env")}, tpm=${tpm || (explicit ? "off" : "env")}, tokensPerDay=${tokensPerDay || "off"})`);
 }
 
 // Forecast one rolling window with no further admissions. A reservation must
@@ -982,25 +985,79 @@ class ModelLimiter {
 const limiters = (globalThis.__prismLimiters ||= new Map());
 const globalLimiters = (globalThis.__prismGlobalLimiters ||= new Map());
 
-// ---- gateway runtime (options.gateways) -------------------------------------
-// When `options.gateways` is absent/empty, the plugin runs a single implicit
-// primary gateway (`id: "prism"`) wired straight into the existing top-level
-// globals (`usage`, `keyPool`, `globalLimiters`, `limiters`, `sessionKeyPins`,
-// `sessionActivity`, `sessionRetries`, `recentErrors`, `PROXY_STATE`).
-// When `options.gateways` is configured, gateway[0] is the primary gateway
-// (handling both `/v1/...` and `/gw/<id>/v1/...`), and each additional entry
-// gets its own isolated runtime (upstream URL, key pool, usage files, rate
-// limits including RPM/TPM/tokensPerDay, sessions, and optional AutoRouter)
-// mounted at `/gw/<id>/...` and selectable via `?gateway=<id>` or RPC
-// `{ gateway: "<id>" }`.
+// ---- gateway runtime (options.gateways + gateways.json) ---------------------
+// Supports both static `options.gateways` (opencode.json) AND live UI-managed
+// providers persisted in `gateways.json` next to `keys.json` (so users can add,
+// edit, and delete custom OpenAI-compatible / Responses / Anthropic-compatible
+// providers directly from the Desktop panel with no manual opencode.json edit
+// and no service restart).
+const GATEWAYS_FILE = process.env.PRISM_PROXY_GATEWAYS_FILE || path.join(HOME_DIR, "gateways.json");
 const gatewayState = (globalThis.__prismGatewayState ||= {
   gateways: [],
   runtimes: new Map(),
+  savedConfigs: new Map(), // id -> normalized config saved via UI / gateways.json
+  deletedIds: new Set(),
   primaryId: "prism",
   autoRouter: null,
   autoRouterAlias: null,
   autoRouterFingerprint: null,
 });
+gatewayState.savedConfigs ||= new Map();
+gatewayState.deletedIds ||= new Set();
+
+function loadSavedGateways() {
+  gatewayState.savedConfigs.clear();
+  gatewayState.deletedIds.clear();
+  try {
+    const j = JSON.parse(fs.readFileSync(GATEWAYS_FILE, "utf8"));
+    if (Array.isArray(j?.gateways)) {
+      for (const raw of j.gateways) {
+        try {
+          const norm = normalizeGateway(raw, 0);
+          gatewayState.savedConfigs.set(norm.id, norm);
+        } catch (e) {
+          log(`ignoring invalid saved gateway in gateways.json: ${e?.message || e}`);
+        }
+      }
+    }
+    if (Array.isArray(j?.deleted)) {
+      for (const id of j.deleted) if (typeof id === "string" && id) gatewayState.deletedIds.add(id);
+    }
+  } catch {}
+}
+
+function persistSavedGateways() {
+  if (retired) return;
+  try {
+    const out = {
+      gateways: [...gatewayState.savedConfigs.values()].map((g) => ({
+        id: g.id,
+        label: g.label,
+        upstream: g.upstream,
+        protocol: g.protocol,
+        keysFile: g.keysFile,
+        limits: g.limits,
+        modelList: g.modelList,
+        models: g.models,
+      })),
+      deleted: [...gatewayState.deletedIds],
+    };
+    fs.writeFileSync(GATEWAYS_FILE, JSON.stringify(out, null, 2) + "\n", "utf8");
+  } catch (e) {
+    log(`could not save gateways.json: ${e?.message || e}`);
+  }
+}
+
+function notifyGatewaysChanged() {
+  try {
+    const listeners = globalThis.__prismGatewayListeners;
+    if (listeners instanceof Set) {
+      for (const fn of listeners) {
+        try { Promise.resolve(fn()).catch(() => {}); } catch {}
+      }
+    }
+  } catch {}
+}
 
 function gatewaySafeFileId(id) {
   return String(id || "prism").replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -1025,6 +1082,9 @@ function makeImplicitPrimaryRuntime() {
     id: "prism",
     label: "Prism usage",
     isPrimary: true,
+    protocol: "openai-responses",
+    modelList: [],
+    autoConfig: null,
     upstream: UPSTREAM,
     upstreamPath: UPSTREAM_PATH,
     rootPath: ROOT_PATH,
@@ -1064,6 +1124,9 @@ function makeGatewayRuntime(cfg, isPrimary, existing) {
     const rt = existing && existing.isPrimary ? existing : makeImplicitPrimaryRuntime();
     rt.id = cfg.id;
     rt.label = cfg.label;
+    rt.protocol = cfg.protocol || "openai-responses";
+    rt.modelList = Array.isArray(cfg.modelList) ? cfg.modelList.slice() : [];
+    rt.autoConfig = cfg.models?.auto ? structuredClone(cfg.models.auto) : null;
     rt.upstream = upstreamUrl;
     rt.upstreamPath = upstreamPath;
     rt.rootPath = rootPath;
@@ -1095,6 +1158,9 @@ function makeGatewayRuntime(cfg, isPrimary, existing) {
     keysLoaded: false,
   };
   rt.label = cfg.label;
+  rt.protocol = cfg.protocol || "openai-compatible";
+  rt.modelList = Array.isArray(cfg.modelList) ? cfg.modelList.slice() : [];
+  rt.autoConfig = cfg.models?.auto ? structuredClone(cfg.models.auto) : null;
   rt.upstream = upstreamUrl;
   rt.upstreamPath = upstreamPath;
   rt.rootPath = rootPath;
@@ -1121,28 +1187,164 @@ function resolveGateway(id) {
   return gatewayState.runtimes.get(id) || null;
 }
 
+function localListenOrigin() {
+  const srv = globalThis.__prismProxyServer;
+  const port = srv?.__prismPort || Number(process.env.PRISM_PROXY_PORT) || PORT_DEFAULT;
+  return `http://${LISTEN_HOST}:${port}`;
+}
+
 function gatewaySummaries() {
   // Always ensure at least the implicit primary gateway is initialized.
   primaryGateway();
-  return [...gatewayState.runtimes.values()].map((rt) => ({
-    id: rt.id,
-    label: rt.label,
-    primary: rt.isPrimary,
-    upstream: rt.upstream.href,
-    routePrefix: rt.isPrimary ? "/v1" : `/gw/${rt.id}/v1`,
-    limits: rt.isPrimary
-      ? {
-          rpm: GLOBAL_LIMIT ? GLOBAL_LIMIT.max : 0,
-          tpm: GLOBAL_TOKEN_LIMIT ? GLOBAL_TOKEN_LIMIT.max : 0,
-          tokensPerDay: GLOBAL_DAY_LIMIT ? GLOBAL_DAY_LIMIT.max : 0,
-        }
-      : {
-          rpm: rt.limits?.rpm || 0,
-          tpm: rt.limits?.tpm || 0,
-          tokensPerDay: rt.limits?.tokensPerDay || 0,
-        },
-    autoRouter: rt.autoRouter ? { id: rt.autoRouterAlias, ...rt.autoRouter.describe() } : null,
-  }));
+  const origin = localListenOrigin();
+  return [...gatewayState.runtimes.values()].map((rt) => {
+    const routePrefix = rt.isPrimary ? "/v1" : `/gw/${rt.id}/v1`;
+    return {
+      id: rt.id,
+      label: rt.label,
+      primary: rt.isPrimary,
+      managed: gatewayState.savedConfigs.has(rt.id),
+      protocol: rt.protocol || (rt.isPrimary ? "openai-responses" : "openai-compatible"),
+      upstream: rt.upstream.href,
+      routePrefix,
+      localBaseURL: `${origin}${routePrefix}`,
+      keyCount: rt.keyPool.length,
+      modelList: Array.isArray(rt.modelList) ? rt.modelList.slice() : [],
+      autoConfig: rt.autoConfig ? structuredClone(rt.autoConfig) : null,
+      limits: rt.isPrimary
+        ? {
+            rpm: GLOBAL_LIMIT ? GLOBAL_LIMIT.max : 0,
+            tpm: GLOBAL_TOKEN_LIMIT ? GLOBAL_TOKEN_LIMIT.max : 0,
+            tokensPerDay: GLOBAL_DAY_LIMIT ? GLOBAL_DAY_LIMIT.max : 0,
+          }
+        : {
+            rpm: rt.limits?.rpm || 0,
+            tpm: rt.limits?.tpm || 0,
+            tokensPerDay: rt.limits?.tokensPerDay || 0,
+          },
+      autoRouter: rt.autoRouter ? { id: rt.autoRouterAlias, ...rt.autoRouter.describe() } : null,
+    };
+  });
+}
+
+function saveGatewayConfig(input) {
+  if (!input || typeof input !== "object") {
+    return { ok: false, status: 400, error: "expected a gateway object" };
+  }
+  let norm;
+  try {
+    norm = normalizeGateway(input, 0);
+  } catch (e) {
+    return { ok: false, status: 400, error: e?.message || "invalid gateway config" };
+  }
+  const primary = primaryGateway();
+  const existing = gatewayState.runtimes.get(norm.id);
+  const isPrimary = existing ? existing.isPrimary : norm.id === primary.id;
+  const prevLimSig = existing ? JSON.stringify(existing.limits || null) : null;
+  const rt = makeGatewayRuntime(norm, isPrimary, existing);
+  gatewayState.runtimes.set(norm.id, rt);
+  gatewayState.savedConfigs.set(norm.id, norm);
+  gatewayState.deletedIds.delete(norm.id);
+
+  if (isPrimary) {
+    applyPrimaryGatewayLimits(norm, true);
+    const limSig = JSON.stringify(norm.limits);
+    if (gatewayState.primaryLimitSig !== limSig) globalLimiters.clear();
+    gatewayState.primaryLimitSig = limSig;
+    gatewayState.primaryId = norm.id;
+    gatewayState.autoRouter = rt.autoRouter;
+    gatewayState.autoRouterAlias = rt.autoRouterAlias;
+    gatewayState.autoRouterFingerprint = rt.autoRouterFingerprint;
+  } else {
+    if (!existing) {
+      loadUsage(rt);
+      loadKeys(rt);
+    } else if (prevLimSig !== JSON.stringify(norm.limits)) {
+      rt.globalLimiters.clear();
+    }
+  }
+
+  // Optional convenience: allow supplying an API key right inside the Add/Edit
+  // provider dialog so users don't have to make a second trip to the Keys section.
+  if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+    const res = applyKeysUpdate({ add: input.apiKey.trim() }, rt);
+    if (!res.ok && res.status !== 409) {
+      log(`gateway "${norm.id}": could not store initial API key (${res.error})`);
+    }
+  }
+
+  persistSavedGateways();
+  log(`gateway "${norm.id}" saved (${norm.protocol} -> ${norm.upstream}, models=${norm.modelList.length}, auto=${norm.models?.auto ? norm.models.auto.id : "off"})`);
+  notifyGatewaysChanged();
+  const summaries = gatewaySummaries();
+  return {
+    ok: true,
+    gateway: summaries.find((g) => g.id === norm.id) || null,
+    gateways: summaries,
+  };
+}
+
+function deleteGatewayConfig(id) {
+  if (typeof id !== "string" || !id.trim()) {
+    return { ok: false, status: 400, error: "missing gateway id" };
+  }
+  const target = gatewayState.runtimes.get(id.trim());
+  if (!target) {
+    return { ok: false, status: 404, error: `unknown gateway "${id}"` };
+  }
+  if (target.isPrimary) {
+    return { ok: false, status: 400, error: "cannot delete the primary gateway" };
+  }
+  gatewayState.runtimes.delete(target.id);
+  gatewayState.savedConfigs.delete(target.id);
+  gatewayState.deletedIds.add(target.id);
+  persistSavedGateways();
+  log(`gateway "${target.id}" deleted`);
+  notifyGatewaysChanged();
+  return { ok: true, gateways: gatewaySummaries() };
+}
+
+async function discoverGatewayModels(input = {}) {
+  const gw = input?.gateway ? resolveGateway(input.gateway) : null;
+  const rawUpstream = (typeof input?.upstream === "string" && input.upstream.trim())
+    ? input.upstream.trim()
+    : gw?.upstream?.href;
+  if (!rawUpstream) {
+    return { ok: false, status: 400, error: "upstream URL is required to fetch models" };
+  }
+  let base;
+  try { base = new URL(rawUpstream); } catch {
+    return { ok: false, status: 400, error: `invalid upstream URL: ${rawUpstream}` };
+  }
+  const cleanPath = base.pathname.replace(/\/$/, "");
+  const modelsUrl = new URL(cleanPath.endsWith("/models") ? cleanPath : `${cleanPath}/models`, base);
+  const protocol = input?.protocol || gw?.protocol || "openai-compatible";
+  const rawKey = (typeof input?.apiKey === "string" && input.apiKey.trim())
+    ? input.apiKey.trim()
+    : (gw?.keyPool?.[0] || null);
+  const headers = { accept: "application/json" };
+  if (rawKey) {
+    headers.authorization = `Bearer ${rawKey}`;
+    if (protocol === "anthropic-compatible") {
+      headers["x-api-key"] = rawKey;
+      headers["anthropic-version"] = "2023-06-01";
+    }
+  } else if (gw?.authState?.lastAuthHeader) {
+    headers.authorization = gw.authState.lastAuthHeader;
+  }
+  try {
+    const resp = await fetch(modelsUrl, { headers, redirect: "follow", signal: AbortSignal.timeout(10000) });
+    const text = await resp.text();
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, error: `HTTP ${resp.status}: ${text.replace(/\s+/g, " ").slice(0, 180)}` };
+    }
+    const j = JSON.parse(text);
+    const arr = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : [];
+    const ids = [...new Set(arr.map((e) => (typeof e === "string" ? e : e?.id)).filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim()))].sort();
+    return { ok: true, models: ids };
+  } catch (e) {
+    return { ok: false, status: 502, error: e?.message || "failed to reach upstream /models" };
+  }
 }
 
 function setupGateways(options) {
@@ -1160,15 +1362,48 @@ function setupGateways(options) {
     ? options.gateways
     : (globalThis.__prismGatewayRawOptions !== undefined ? globalThis.__prismGatewayRawOptions : envGateways);
   if (options?.gateways !== undefined) globalThis.__prismGatewayRawOptions = options.gateways;
-  let gateways = [];
+  let staticGateways = [];
   try {
-    gateways = normalizeGatewayList(raw);
+    staticGateways = normalizeGatewayList(raw);
   } catch (e) {
     log(`ignoring invalid "gateways" option: ${e?.message || e}`);
-    gateways = [];
+    staticGateways = [];
   }
-  gatewayState.gateways = gateways;
-  if (gateways.length === 0) {
+  loadSavedGateways();
+
+  // Merge static options.gateways with runtime gateways.json:
+  // - If static options exist, start with them (skipping any non-primary id
+  //   explicitly deleted in gateways.json).
+  // - If no static options exist, keep the implicit primary `prism` runtime,
+  //   unless gateways.json has an override for `prism`.
+  // - Then apply any overrides / newly created gateways from gateways.json.
+  const merged = [];
+  const byId = new Map();
+  if (staticGateways.length > 0) {
+    for (let i = 0; i < staticGateways.length; i++) {
+      const g = staticGateways[i];
+      if (i > 0 && gatewayState.deletedIds.has(g.id)) continue;
+      byId.set(g.id, g);
+      merged.push(g);
+    }
+  }
+  for (const saved of gatewayState.savedConfigs.values()) {
+    if (byId.has(saved.id)) {
+      const idx = merged.findIndex((g) => g.id === saved.id);
+      if (idx >= 0) merged[idx] = saved;
+      byId.set(saved.id, saved);
+    } else if (staticGateways.length === 0 && saved.id === "prism") {
+      // Saved override for the implicit primary prism gateway comes first
+      merged.unshift(saved);
+      byId.set(saved.id, saved);
+    } else {
+      merged.push(saved);
+      byId.set(saved.id, saved);
+    }
+  }
+
+  gatewayState.gateways = merged;
+  if (merged.length === 0) {
     const def = makeImplicitPrimaryRuntime();
     gatewayState.runtimes.clear();
     gatewayState.runtimes.set(def.id, def);
@@ -1180,15 +1415,24 @@ function setupGateways(options) {
   }
 
   const nextRuntimes = new Map();
-  gateways.forEach((cfg, idx) => {
-    const isPrimary = idx === 0;
+  // When no static gateways were configured and gateways.json only holds extra
+  // secondary providers (no "prism" override), keep the implicit primary prism
+  // gateway at index 0 so `/v1/...` continues serving PrismRouter unchanged!
+  const hasExplicitPrimary = staticGateways.length > 0 || byId.has("prism");
+  if (!hasExplicitPrimary) {
+    const prevPrimary = gatewayState.runtimes.get("prism");
+    const def = prevPrimary && prevPrimary.isPrimary ? prevPrimary : makeImplicitPrimaryRuntime();
+    nextRuntimes.set(def.id, def);
+    gatewayState.primaryId = def.id;
+  }
+
+  merged.forEach((cfg, idx) => {
+    const isPrimary = hasExplicitPrimary && idx === 0;
     const prev = gatewayState.runtimes.get(cfg.id);
     const rt = makeGatewayRuntime(cfg, isPrimary, prev);
     nextRuntimes.set(cfg.id, rt);
     if (isPrimary) {
-      applyPrimaryGatewayLimits(cfg);
-      // Clear already-instantiated primary global limiters only if the limit
-      // caps actually changed from what was previously applied.
+      applyPrimaryGatewayLimits(cfg, gatewayState.savedConfigs.has(cfg.id));
       const limSig = JSON.stringify(cfg.limits);
       if (gatewayState.primaryLimitSig && gatewayState.primaryLimitSig !== limSig) {
         globalLimiters.clear();
@@ -1207,7 +1451,6 @@ function setupGateways(options) {
     }
   });
   gatewayState.runtimes = nextRuntimes;
-  // Load usage & keys for any newly added non-primary gateway right away.
   for (const rt of gatewayState.runtimes.values()) {
     if (!rt.isPrimary) {
       loadUsage(rt);
@@ -1787,7 +2030,9 @@ const authState = (globalThis.__prismAuthState ||= { lastAuthHeader: null }); //
 async function pingModel(model, auth, pingSlot = 0, gw = null) {
   const target = gw || primaryGateway();
   const started = Date.now();
-  const endpoint = target.isPrimary ? (ROOT_MODELS.get(model) ?? "/chat/completions") : "/chat/completions";
+  const endpoint = target.isPrimary
+    ? (ROOT_MODELS.get(model) ?? "/chat/completions")
+    : (target.protocol === "anthropic-compatible" ? "/messages" : "/chat/completions");
   if (endpoint === "/images/generations") return { model, ok: false, skipped: true, ms: 0, error: "Image model; no chat ping" };
   // Include the reply budget so the token reservation cannot push a window over
   // its cap: the limiter sees prompt + max_tokens up front.
@@ -2480,11 +2725,11 @@ async function handle(req, res) {
   res.on("close", () => activeResponses.delete(res));
   if (retired) { try { res.setHeader("connection", "close"); } catch {} }
 
-  // CORS preflight for the panel's POST /ping.
+  // CORS preflight for the panel's POST /ping and gateway management routes.
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "access-control-allow-origin": "*",
-      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
       "access-control-allow-headers": "content-type",
       "access-control-max-age": "600",
     });
@@ -2546,8 +2791,32 @@ async function handle(req, res) {
   if (req.method === "GET" && url.pathname === "/healthz") {
     return send(res, 200, "text/plain", "prism-proxy OK\n");
   }
-  if (req.method === "GET" && url.pathname === "/gateways") {
-    return send(res, 200, "application/json", JSON.stringify({ gateways: gatewaySummaries() }, null, 2) + "\n", CORS_HEADERS);
+  if (url.pathname === "/gateways") {
+    if (req.method === "GET") {
+      return send(res, 200, "application/json", JSON.stringify({ gateways: gatewaySummaries() }, null, 2) + "\n", CORS_HEADERS);
+    }
+    if (req.method === "POST") {
+      const raw = await readBody(req);
+      let body = {};
+      try { body = JSON.parse(raw.toString("utf8") || "{}"); } catch { return sendJson(res, 400, '{"error":"invalid JSON"}'); }
+      const result = saveGatewayConfig(body);
+      if (!result.ok) return sendJson(res, result.status, JSON.stringify({ error: result.error }), CORS_HEADERS);
+      return send(res, 200, "application/json", JSON.stringify(result, null, 2) + "\n", CORS_HEADERS);
+    }
+  }
+  if (req.method === "POST" && url.pathname === "/gateways/discover") {
+    const raw = await readBody(req);
+    let body = {};
+    try { body = JSON.parse(raw.toString("utf8") || "{}"); } catch { return sendJson(res, 400, '{"error":"invalid JSON"}'); }
+    const result = await discoverGatewayModels(body);
+    if (!result.ok) return sendJson(res, result.status, JSON.stringify({ error: result.error }), CORS_HEADERS);
+    return send(res, 200, "application/json", JSON.stringify(result, null, 2) + "\n", CORS_HEADERS);
+  }
+  if (req.method === "DELETE" && /^\/gateways\/([a-zA-Z][a-zA-Z0-9_-]{0,63})$/.test(url.pathname)) {
+    const id = url.pathname.slice("/gateways/".length);
+    const result = deleteGatewayConfig(id);
+    if (!result.ok) return sendJson(res, result.status, JSON.stringify({ error: result.error }), CORS_HEADERS);
+    return send(res, 200, "application/json", JSON.stringify(result, null, 2) + "\n", CORS_HEADERS);
   }
   if (req.method === "GET" && url.pathname === "/keys/reveal") {
     // The only route that returns a full key. It answers one key per request,
@@ -2591,7 +2860,7 @@ async function handle(req, res) {
 
     const defaultModels = gw.isPrimary
       ? (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(",")).split(",").map((s) => s.trim()).filter(Boolean)
-      : (gw.autoRouter ? gw.autoRouter.order.map((c) => c.model) : []);
+      : [...new Set([...(gw.modelList || []), ...(gw.autoRouter ? gw.autoRouter.order.map((c) => c.model) : [])])];
     const models = requested && requested.length ? [...new Set(requested)] : defaultModels;
 
     if (req.headers.authorization) gw.authState.lastAuthHeader = req.headers.authorization;
@@ -3818,27 +4087,28 @@ function applyKeysUpdate(body, gw = null) {
 // loopback-restricted.
 const obj = { type: "object", additionalProperties: true };
 
+const rejectedError = {
+  rejected: {
+    type: "object",
+    properties: { status: { type: "number" }, error: { type: "string" } },
+    required: ["status", "error"],
+    additionalProperties: false,
+  },
+};
+
 export const ProxyRpc = {
   id: "prism.panel",
   events: {},
   methods: {
     gateways: { input: obj, output: obj },
+    gatewaySave: { input: obj, output: obj, errors: rejectedError },
+    gatewayDelete: { input: obj, output: obj, errors: rejectedError },
+    gatewayModels: { input: obj, output: obj, errors: rejectedError },
     usage: { input: obj, output: obj },
     status: { input: obj, output: obj },
     limits: { input: obj, output: obj },
     keysList: { input: obj, output: obj },
-    keysUpdate: {
-      input: obj,
-      output: obj,
-      errors: {
-        rejected: {
-          type: "object",
-          properties: { status: { type: "number" }, error: { type: "string" } },
-          required: ["status", "error"],
-          additionalProperties: false,
-        },
-      },
-    },
+    keysUpdate: { input: obj, output: obj, errors: rejectedError },
     ping: { input: obj, output: obj },
   },
 };
@@ -3848,7 +4118,7 @@ async function runPing(config) {
   const requested = Array.isArray(config?.models) ? config.models.filter((m) => typeof m === "string" && m) : null;
   const fallbackList = target.isPrimary
     ? (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(",")).split(",").map((s) => s.trim()).filter(Boolean)
-    : (target.autoRouter ? target.autoRouter.order.map((c) => c.model) : []);
+    : [...new Set([...(target.modelList || []), ...(target.autoRouter ? target.autoRouter.order.map((c) => c.model) : [])])];
   const models = requested && requested.length ? [...new Set(requested)] : fallbackList;
   const auth = target.authState.lastAuthHeader || null;
   const results = await pingModels(models, auth, target);
@@ -3904,7 +4174,7 @@ async function startServer(port, mode) {
   }
   // Only the copy that will serve loads the state files. A duplicate copy stops
   // above and never reads or writes them.
-  if (mode === "standalone" && process.env.PRISM_PROXY_GATEWAYS) setupGateways({});
+  if (mode === "standalone") setupGateways({});
   loadUsage();
   loadKeys();
   for (const rt of gatewayState.runtimes.values()) {
@@ -4060,8 +4330,19 @@ export default {
     // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
     // through JSON keeps the RPC responses strictly identical to the HTTP ones.
     const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
-    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing, limitsReport, gatewaySummaries });
+    const reporters = (globalThis.__prismReporters ||= {
+      usageReport, statusReport, keysReport, applyKeysUpdate, runPing, limitsReport,
+      gatewaySummaries, saveGatewayConfig, deleteGatewayConfig, discoverGatewayModels,
+    });
     reporters.gatewaySummaries ||= gatewaySummaries;
+    reporters.saveGatewayConfig ||= saveGatewayConfig;
+    reporters.deleteGatewayConfig ||= deleteGatewayConfig;
+    reporters.discoverGatewayModels ||= discoverGatewayModels;
+    const rejectRpc = (context, result) => {
+      const rejected = context?.error?.("rejected", result.error, { status: result.status, error: result.error });
+      if (rejected) throw rejected;
+      throw new Error(result.error);
+    };
     try {
       if (ctx?.rpc?.register) {
         await ctx.rpc.register(ProxyRpc, {
@@ -4069,6 +4350,21 @@ export default {
           // so a handler that returns a plain object instead of a Promise fails with
           // "t(a).then is not a function" — async here isn't optional.
           gateways: async () => jsonSafe({ gateways: reporters.gatewaySummaries() }),
+          gatewaySave: async (input, context) => {
+            const result = reporters.saveGatewayConfig(input || {});
+            if (!result.ok) rejectRpc(context, result);
+            return jsonSafe(result);
+          },
+          gatewayDelete: async (input, context) => {
+            const result = reporters.deleteGatewayConfig(input?.id);
+            if (!result.ok) rejectRpc(context, result);
+            return jsonSafe(result);
+          },
+          gatewayModels: async (input, context) => {
+            const result = await reporters.discoverGatewayModels(input || {});
+            if (!result.ok) rejectRpc(context, result);
+            return jsonSafe(result);
+          },
           usage: async (input) => jsonSafe(reporters.usageReport(input?.gateway)),
           status: async (input) => jsonSafe(reporters.statusReport(input?.gateway)),
           limits: async () => jsonSafe(reporters.limitsReport()),
@@ -4079,13 +4375,7 @@ export default {
           keysUpdate: async (input, context) => {
             const payload = input || {};
             const result = reporters.applyKeysUpdate(payload, payload.gateway);
-            if (!result.ok) {
-              // Declared error, so the panel receives { status, error } instead
-              // of an opaque transport failure.
-              const rejected = context?.error?.("rejected", result.error, { status: result.status, error: result.error });
-              if (rejected) throw rejected;
-              throw new Error(result.error);
-            }
+            if (!result.ok) rejectRpc(context, result);
             return jsonSafe(reporters.keysReport(payload.gateway));
           },
           ping: async (input) => jsonSafe(await reporters.runPing(input || {})),

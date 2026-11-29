@@ -1,6 +1,48 @@
+import { PROTOCOL_PACKAGES } from "./gateway-config.js";
+
 const CHAT = "@opencode/ai/providers/openai-compatible";
 const RESPONSES = `${CHAT}/responses`;
 const MESSAGES = "@opencode/ai/providers/anthropic-compatible";
+
+function activeGateways() {
+  try {
+    const list = globalThis.__prismReporters?.gatewaySummaries?.();
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function managedProviderIds() {
+  const ids = new Set(["prism"]);
+  for (const gw of activeGateways()) if (gw?.id) ids.add(gw.id);
+  return ids;
+}
+
+function buildModelInfo(providerID, modelID, pkg, editor, displayName) {
+  const lookupPool = pkg === MESSAGES ? ["anthropic", "openai"] : ["openai", "anthropic"];
+  let template = null;
+  for (const pid of lookupPool) {
+    const t = editor.get?.(pid)?.models?.get?.(modelID);
+    if (t) { template = t; break; }
+  }
+  return {
+    id: modelID,
+    modelID,
+    providerID,
+    name: displayName || template?.name || modelID,
+    package: pkg,
+    capabilities: template?.capabilities
+      ? structuredClone(template.capabilities)
+      : { input: ["text", "image"], output: ["text"], tools: true },
+    variants: template?.variants ? structuredClone(template.variants) : [],
+    time: template?.time ? structuredClone(template.time) : { released: 0 },
+    cost: template?.cost ? structuredClone(template.cost) : [],
+    status: "active",
+    enabled: true,
+    limit: template?.limit ? structuredClone(template.limit) : { context: 128000, output: 16384 },
+  };
+}
 // Root aliases appended by the proxy sometimes have no capabilities metadata.
 const rootChat = new Map([
   ...["claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-5"].map(id => [id, MESSAGES]),
@@ -90,7 +132,8 @@ async function setupScheduling(ctx, endpoint) {
   await ctx.session.hook('prompt', async e => {
     if (e.metadata?.prismPriority === 'background') return;
     const result = await ctx.session.get({sessionID:e.sessionID});
-    if ((result?.data ?? result)?.model?.providerID === 'prism') e.metadata = {...e.metadata, prismPriority:'normal'};
+    const pid = (result?.data ?? result)?.model?.providerID;
+    if (pid && managedProviderIds().has(pid)) e.metadata = {...e.metadata, prismPriority:'normal'};
   });
   const turnPriority = new Map();
   const families = new Map();
@@ -151,7 +194,7 @@ async function setupScheduling(ctx, endpoint) {
     const current = e.messages.findLast(m => m.role === 'user' && m.metadata?.prismPriority);
     const {inherited} = await family(e.sessionID);
     await recordTurn(e.sessionID,inherited || current?.metadata.prismPriority === 'background' ? 'background' : 'normal');
-  }, {providerID:'prism'});
+  });
   await ctx.session.hook('http.request', async e => {
     if (new URL(e.request.url).origin !== endpoint.origin) return;
     const {ancestors,inherited} = await family(e.sessionID);
@@ -159,7 +202,7 @@ async function setupScheduling(ctx, endpoint) {
     headers.set('x-opencode-session-id',e.sessionID);
     headers.set('x-prism-ancestors',ancestors.join(','));
     headers.set('x-prism-priority',inherited ? 'background' : turnPriority.get(e.sessionID) || 'normal');
-  }, {providerID:'prism'});
+  });
 }
 
 export default {
@@ -176,13 +219,79 @@ export default {
     const stop = new AbortController();
     let inFlight;
 
+    const proxyOrigin = endpoint.origin;
+
+    // Register custom proxy-managed gateways directly into OpenCode's provider
+    // registry so users can add any OpenAI-compatible, Responses, or
+    // Anthropic-compatible provider from the Desktop UI without hand-editing
+    // opencode.json (or needing OpenCode's removed built-in custom OpenAI flow).
+    if (typeof ctx.provider?.transform === "function") {
+      await ctx.provider.transform((editor) => {
+        for (const gw of activeGateways()) {
+          if (gw.primary) continue;
+          const pkg = PROTOCOL_PACKAGES[gw.protocol] || CHAT;
+          const localBaseURL = gw.localBaseURL || `${proxyOrigin}${gw.routePrefix || `/gw/${gw.id}/v1`}`;
+          const modelIds = new Set(Array.isArray(gw.modelList) ? gw.modelList : []);
+          const autoCfg = gw.autoConfig;
+          if (autoCfg?.candidates) {
+            for (const c of autoCfg.candidates) if (c?.model) modelIds.add(c.model);
+          }
+          const models = [];
+          if (autoCfg?.id) {
+            models.push(buildModelInfo(gw.id, autoCfg.id, pkg, editor, `Auto Router (${autoCfg.id})`));
+          }
+          for (const mid of modelIds) {
+            if (autoCfg?.id && mid === autoCfg.id) continue;
+            models.push(buildModelInfo(gw.id, mid, pkg, editor));
+          }
+          const existing = editor.get?.(gw.id);
+          if (existing) {
+            editor.update(gw.id, (p) => {
+              p.name = gw.label || gw.id;
+              p.activation = "enabled";
+              p.package = pkg;
+              p.settings = { ...(p.settings || {}), baseURL: localBaseURL, apiKey: p.settings?.apiKey || "managed-by-proxy" };
+            });
+            if (models.length && typeof editor.models?.set === "function") {
+              editor.models.set(gw.id, models);
+            }
+          } else {
+            editor.add({
+              info: {
+                id: gw.id,
+                name: gw.label || gw.id,
+                activation: "enabled",
+                package: pkg,
+                settings: {
+                  baseURL: localBaseURL,
+                  apiKey: "managed-by-proxy",
+                },
+              },
+              models,
+            });
+          }
+        }
+      });
+    }
+
     await ctx.model.transform(editor => {
       const provider = editor.provider.get("prism");
       if (!provider) return;
+      const primaryGw = activeGateways().find((g) => g.primary);
+      const primaryAutoId = primaryGw?.autoConfig?.id || null;
       // Drop models this transform added before the gateway removed them from
       // its catalog; a model the user configured stays.
       for (const model of editor.list("prism")) {
+        if (primaryAutoId && model.id === primaryAutoId) continue;
         if (!ids.includes(model.id) && !provider.models.has(model.id)) editor.remove("prism", model.id);
+      }
+      if (primaryAutoId && !editor.get("prism", primaryAutoId)) {
+        editor.update("prism", primaryAutoId, (model) => {
+          model.package = CHAT;
+          model.name = `Auto Router (${primaryAutoId})`;
+          model.capabilities = { input: ["text", "image"], output: ["text"], tools: true };
+          model.limit = { context: 200000, output: 16384 };
+        });
       }
       for (const id of ids) {
         const adapter = rootChat.get(id) || (/^gpt-[56](?:[.-]|$)/.test(id) ? RESPONSES : CHAT);
@@ -208,6 +317,13 @@ export default {
       }
     });
 
+    const onGatewaysChanged = async () => {
+      if (typeof ctx.provider?.reload === "function") await ctx.provider.reload();
+      else if (typeof ctx.model?.reload === "function") await ctx.model.reload();
+    };
+    const listeners = (globalThis.__prismGatewayListeners ||= new Set());
+    listeners.add(onGatewaysChanged);
+
     async function readCatalog() {
       const response = await fetch(endpoint, { cache: "no-store", redirect: "error", signal: AbortSignal.any([stop.signal, AbortSignal.timeout(10000)]) });
       if (!response.ok) throw new Error(`Prism catalog returned HTTP ${response.status}`);
@@ -226,6 +342,10 @@ export default {
     await ctx.rpc.register(catalogRpc, { sync });
     void sync().catch(() => {});
     const timer = setInterval(() => void sync().catch(() => {}), 15 * 60000);
-    return () => { stop.abort(); clearInterval(timer); };
+    return () => {
+      listeners.delete(onGatewaysChanged);
+      stop.abort();
+      clearInterval(timer);
+    };
   },
 };

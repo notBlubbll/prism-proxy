@@ -48,7 +48,7 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
     "__prismGatewayRawOptions", "__prismLimiters", "__prismGlobalLimiters",
     "__prismKeyPool", "__prismSessionKeyPins", "__prismSessionActivity",
     "__prismSessionRetries", "__prismRecentErrors", "__prismProxyState",
-    "__prismUsage", "__prismHolds", "__prismEntry",
+    "__prismUsage", "__prismHolds", "__prismEntry", "__prismGatewayListeners",
   ]) {
     delete globalThis[k];
   }
@@ -58,6 +58,7 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
     PRISM_PROXY_PORT: String(port),
     PRISM_PROXY_UPSTREAM: gateways[0].upstream,
     PRISM_PROXY_KEYS_FILE: join(dir, "keys.json"),
+    PRISM_PROXY_GATEWAYS_FILE: join(dir, "gateways.json"),
     PRISM_PROXY_KEYS: "",
     PRISM_PROXY_GLOBAL_LIMITS: "",
     PRISM_PROXY_GLOBAL_TOKEN_LIMITS: "",
@@ -79,12 +80,18 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
 
   const mod = await import(pathToFileURL(entry).href);
   const impls = {};
+  let providerTransformFn = null;
+  let providerReloads = 0;
   const fakeCtx = {
     options: { usageEndpoint: "http://127.0.0.1:1/usage", gateways },
     rpc: { register: (def, impl) => { impls[def.id] = impl; return { dispose() {} }; } },
     command: { transform: async () => {} },
     session: { hook: async () => {}, get: async () => undefined, prompt: async () => {} },
     storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    provider: {
+      transform: async (fn) => { providerTransformFn = fn; },
+      reload: async () => { providerReloads++; },
+    },
     model: { transform: async () => {}, reload: async () => {} },
   };
   const dispose = await mod.default.setup(fakeCtx);
@@ -103,7 +110,23 @@ async function loadMultiGatewayProxy(t, { gateways, env = {} }) {
     const server = globalThis.__prismProxyServer;
     if (server) try { server.__prismShutdown?.(); } catch {}
   });
-  return { baseUrl, impl: impls["prism.panel"], dir };
+  return {
+    baseUrl,
+    impl: impls["prism.panel"],
+    dir,
+    getProviderReloads: () => providerReloads,
+    runProviderTransform: () => {
+      const added = new Map();
+      if (!providerTransformFn) return added;
+      providerTransformFn({
+        get: (id) => added.get(id),
+        add: (entry) => added.set(entry.info.id, entry),
+        update: (id, fn) => { const cur = added.get(id); if (cur) fn(cur.info); },
+        models: { set: (id, list) => { const cur = added.get(id); if (cur) cur.models = list; } },
+      });
+      return added;
+    },
+  };
 }
 
 test("multi-gateway routing isolates upstream, keys, usage, and RPC per gateway", async (t) => {
@@ -309,4 +332,78 @@ test("auto-router prefers highest weight, fails over mid-request on 503, enters 
   const st2 = await impl.status({});
   assert.equal(st2.autoRouter.active, "claude-sonnet-5");
   assert.equal(st2.autoRouter.reason, null);
+});
+
+test("UI gatewaySave/gatewayModels/gatewayDelete creates live provider, registers in OpenCode, discovers models, and deletes cleanly", async (t) => {
+  const up1 = await startFakeUpstream(t, (req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [] }));
+  });
+  const seenCustom = [];
+  const upCustom = await startFakeUpstream(t, (req, res, json) => {
+    if (req.url.endsWith("/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "gpt-4.1" }, { id: "o3-mini" }] }));
+      return;
+    }
+    seenCustom.push({ auth: req.headers.authorization, model: json?.model });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      id: "cmpl-ui",
+      choices: [{ message: { role: "assistant", content: "ui-provider-ok" } }],
+      usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+    }));
+  });
+
+  const { baseUrl, impl, getProviderReloads, runProviderTransform } = await loadMultiGatewayProxy(t, {
+    gateways: [{ id: "prism", label: "Prism", upstream: up1, keys: ["sk-prism-1"] }],
+  });
+
+  // 1. Discover models from the custom upstream before even saving
+  const disc = await impl.gatewayModels({ upstream: upCustom, apiKey: "sk-custom-9999", protocol: "openai-compatible" });
+  assert.deepEqual(disc.models, ["gpt-4.1", "o3-mini"]);
+
+  // 2. Save new custom OpenAI-compatible provider with key, limits, models, and auto-router
+  const saved = await impl.gatewaySave({
+    id: "my-openai",
+    label: "My OpenAI",
+    upstream: upCustom,
+    protocol: "openai-compatible",
+    apiKey: "sk-custom-9999",
+    limits: { rpm: 15, tpm: 500000, tokensPerDay: 10000000 },
+    modelList: ["gpt-4.1", "o3-mini"],
+    models: { auto: { id: "auto", candidates: [{ model: "gpt-4.1", weight: 10 }, { model: "o3-mini", weight: 5 }] } },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.gateways.length, 2);
+  assert.equal(getProviderReloads(), 1, "saving a gateway triggers ctx.provider.reload()");
+
+  // 3. Verify ctx.provider.transform exposes the new provider & models (including auto alias) to OpenCode
+  const providers = runProviderTransform();
+  const customProvider = providers.get("my-openai");
+  assert.ok(customProvider, "custom provider registered into OpenCode via ctx.provider.transform");
+  assert.equal(customProvider.info.name, "My OpenAI");
+  assert.equal(customProvider.info.package, "@opencode/ai/providers/openai-compatible");
+  assert.equal(customProvider.info.settings.baseURL, `${baseUrl}/gw/my-openai/v1`);
+  const modelIds = customProvider.models.map((m) => m.id).sort();
+  assert.deepEqual(modelIds, ["auto", "gpt-4.1", "o3-mini"]);
+
+  // 4. Send a real chat request through the newly created provider's auto-router
+  const chat = await fetch(`${baseUrl}/gw/my-openai/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(chat.status, 200);
+  assert.equal((await chat.json()).choices[0].message.content, "ui-provider-ok");
+  assert.equal(seenCustom[0].auth, "Bearer sk-custom-9999");
+  assert.equal(seenCustom[0].model, "gpt-4.1");
+
+  // 5. Delete the custom provider cleanly (and confirm primary cannot be deleted)
+  await assert.rejects(() => impl.gatewayDelete({ id: "prism" }), /cannot delete the primary gateway/);
+  const del = await impl.gatewayDelete({ id: "my-openai" });
+  assert.equal(del.ok, true);
+  assert.equal(del.gateways.length, 1);
+  assert.equal(getProviderReloads(), 2);
+  assert.equal(runProviderTransform().has("my-openai"), false);
 });

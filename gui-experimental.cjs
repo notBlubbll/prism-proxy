@@ -23,24 +23,24 @@ const schedulingRpc = { id:'prism.scheduling', events:{}, methods:{control:{inpu
 // the same whether it's running alongside the proxy or on a different machine.
 // Deliberately absent here too: key reveal stays HTTP-only and loopback-restricted.
 const panelObj = { type: "object", additionalProperties: true };
+const panelRejected = {
+  rejected: {
+    type: "object",
+    properties: { status: { type: "number" }, error: { type: "string" } },
+    required: ["status", "error"],
+    additionalProperties: false,
+  },
+};
 const panelRpc = { id: "prism.panel", events: {}, methods: {
   gateways: { input: panelObj, output: panelObj },
+  gatewaySave: { input: panelObj, output: panelObj, errors: panelRejected },
+  gatewayDelete: { input: panelObj, output: panelObj, errors: panelRejected },
+  gatewayModels: { input: panelObj, output: panelObj, errors: panelRejected },
   usage: { input: panelObj, output: panelObj },
   status: { input: panelObj, output: panelObj },
   limits: { input: panelObj, output: panelObj },
   keysList: { input: panelObj, output: panelObj },
-  keysUpdate: {
-    input: panelObj,
-    output: panelObj,
-    errors: {
-      rejected: {
-        type: "object",
-        properties: { status: { type: "number" }, error: { type: "string" } },
-        required: ["status", "error"],
-        additionalProperties: false,
-      },
-    },
-  },
+  keysUpdate: { input: panelObj, output: panelObj, errors: panelRejected },
   ping: { input: panelObj, output: panelObj },
 } };
 // RPC goes through ctx.client, which the docs say "changes after the server
@@ -204,6 +204,20 @@ function money(n) {
 const BORDER = "1px solid var(--v2-border-border-muted)";
 const PAUSE_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M4 3h2.5v10H4zm5.5 0H12v10H9.5z"/></svg>';
 const PLAY_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.3v9.4L12.4 8z"/></svg>';
+const PLUS_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+const SLIDERS_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.5" fill="currentColor"/><circle cx="10.5" cy="8" r="1.5" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.5" fill="currentColor"/></svg>';
+
+const PROTOCOL_OPTIONS = [
+  { value: "openai-compatible", label: "OpenAI Chat Completions (/chat/completions)" },
+  { value: "openai-responses", label: "OpenAI Responses (/responses)" },
+  { value: "anthropic-compatible", label: "Anthropic Messages (/messages)" },
+];
+
+function slugifyProviderId(text) {
+  let s = String(text || "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  if (s && !/^[a-z]/.test(s)) s = "p-" + s;
+  return s.slice(0, 48);
+}
 
 // Per-gateway UI state so switching between provider tabs preserves each
 // provider's selected time range, key filter, disclosure state, and expansions.
@@ -221,6 +235,8 @@ function viewStateFor(gwId) {
 function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel, gwOpts = {}) {
   const initialGwId = gwOpts.gatewayId || null;
   const icons = gwOpts.icons || {};
+  const dialogs = gwOpts.dialogs || null;
+  const toasts = gwOpts.toasts || null;
   const [activeGw, setActiveGw] = createSignal(initialGwId);
   const currentGwId = () => activeGw();
   const isPrimaryGw = () => {
@@ -344,6 +360,24 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-key-field:disabled { color:var(--v2-text-text-muted); }
     .prism-usage-panel .prism-key-cell { display:flex; min-width:0; }
     .prism-usage-panel .prism-key-cell > * { width:100%; justify-content:center; }
+    .prism-dlg-form { display:flex; flex-direction:column; gap:12px; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
+    .prism-dlg-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+    .prism-dlg-grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
+    .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+    .prism-dlg-label { font-size:11px; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); }
+    .prism-dlg-hint { font-size:11px; color:var(--v2-text-text-faint); line-height:1.4; }
+    .prism-dlg-section { border-top:1px solid var(--v2-border-border-muted); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
+    .prism-dlg-textarea { width:100%; box-sizing:border-box; min-height:64px; padding:6px 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); font-family:var(--v2-font-family-code,monospace); font-size:12px; resize:vertical; }
+    .prism-dlg-chips { display:flex; flex-wrap:wrap; gap:4px; max-height:110px; overflow:auto; padding:4px 0; }
+    .prism-dlg-chip { font:inherit; font-size:11px; padding:2px 7px; border-radius:var(--radius-sm,4px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); cursor:pointer; }
+    .prism-dlg-chip:hover { background:var(--v2-overlay-simple-overlay-hover); }
+    .prism-dlg-chip[data-selected="true"] { background:var(--v2-state-bg-success); border-color:var(--v2-state-border-success); color:var(--v2-state-fg-success); }
+    .prism-dlg-cand { display:grid; grid-template-columns:minmax(0,1fr) 74px auto; gap:6px; align-items:center; }
+    .prism-dlg-error { font-size:12px; color:var(--v2-state-fg-danger); }
+    .prism-dlg-footer { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
+    .prism-dlg-footer-right { display:flex; align-items:center; gap:6px; margin-left:auto; }
+    .prism-dlg-backdrop { position:fixed; inset:0; background:var(--v2-overlay-simple-overlay-scrim,rgba(0,0,0,.45)); display:grid; place-items:center; z-index:9999; padding:16px; }
+    .prism-dlg-card { width:min(540px,100%); max-height:90vh; overflow:auto; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -354,6 +388,569 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       get children() { return createComponent(ui.IconButton, props); },
     }));
     return slot;
+  }
+
+  function ensureDialogStyles() {
+    if (document.getElementById("prism-dialog-styles")) return;
+    const s = document.createElement("style");
+    s.id = "prism-dialog-styles";
+    s.textContent = `
+      .prism-dlg-form { display:flex; flex-direction:column; gap:12px; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
+      .prism-dlg-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+      .prism-dlg-grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
+      .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+      .prism-dlg-label { font-size:11px; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); }
+      .prism-dlg-hint { font-size:11px; color:var(--v2-text-text-faint); line-height:1.4; }
+      .prism-dlg-section { border-top:1px solid var(--v2-border-border-muted); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
+      .prism-dlg-textarea { width:100%; box-sizing:border-box; min-height:64px; padding:6px 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); font-family:var(--v2-font-family-code,monospace); font-size:12px; resize:vertical; }
+      .prism-dlg-chips { display:flex; flex-wrap:wrap; gap:4px; max-height:110px; overflow:auto; padding:4px 0; }
+      .prism-dlg-chip { font:inherit; font-size:11px; padding:2px 7px; border-radius:var(--radius-sm,4px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); cursor:pointer; }
+      .prism-dlg-chip:hover { background:var(--v2-overlay-simple-overlay-hover); }
+      .prism-dlg-chip[data-selected="true"] { background:var(--v2-state-bg-success); border-color:var(--v2-state-border-success); color:var(--v2-state-fg-success); }
+      .prism-dlg-cand { display:grid; grid-template-columns:minmax(0,1fr) 74px auto; gap:6px; align-items:center; }
+      .prism-dlg-error { font-size:12px; color:var(--v2-state-fg-danger); }
+      .prism-dlg-footer { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
+      .prism-dlg-footer-right { display:flex; align-items:center; gap:6px; margin-left:auto; }
+      .prism-dlg-backdrop { position:fixed; inset:0; background:var(--v2-overlay-simple-overlay-scrim,rgba(0,0,0,.45)); display:grid; place-items:center; z-index:9999; padding:16px; }
+      .prism-dlg-card { width:min(540px,100%); max-height:90vh; overflow:auto; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
+    `;
+    document.head.appendChild(s);
+  }
+
+  function switchGateway(nextId) {
+    if (!nextId) return;
+    setActiveGw(nextId);
+    const vs = activeView();
+    win = vs.win;
+    ranges.toggleAttribute("data-animate", false);
+    ranges.style.setProperty("--range-index", WINDOWS.indexOf(win));
+    setKeyView(vs.keyView);
+    setKeysOpen(vs.keysOpen);
+    const c = cacheForActive();
+    data = c.data;
+    sessions = c.sessions;
+    keys = c.keys;
+    pins = c.pins;
+    slots = c.slots;
+    overflowActive = c.overflowActive;
+    keySig = "";
+    renderSessions();
+    renderKeys();
+    paint();
+    void refresh(true);
+  }
+
+  function makeDialogInput({ label, value, setValue, type = "text", placeholder = "", disabled = false }) {
+    const wrap = document.createElement("div");
+    wrap.style.minWidth = "0";
+    if (typeof ui.TextInput === "function") {
+      insert(wrap, createComponent(ui.TextInput, {
+        label,
+        type,
+        placeholder,
+        get value() { return value(); },
+        get disabled() { return typeof disabled === "function" ? disabled() : disabled; },
+        onInput: (v) => setValue(v),
+      }));
+    } else {
+      const inp = document.createElement("input");
+      inp.type = type;
+      inp.placeholder = placeholder;
+      inp.setAttribute("aria-label", label);
+      inp.className = "prism-key-field";
+      createEffect(() => {
+        inp.disabled = Boolean(typeof disabled === "function" ? disabled() : disabled);
+        if (inp.value !== value()) inp.value = value();
+      });
+      inp.oninput = () => setValue(inp.value);
+      wrap.appendChild(inp);
+    }
+    return wrap;
+  }
+
+  function makeFieldBlock(labelText, controlEl, hintText) {
+    const box = document.createElement("div");
+    box.className = "prism-dlg-field";
+    const lbl = document.createElement("div");
+    lbl.className = "prism-dlg-label";
+    lbl.textContent = labelText;
+    box.append(lbl, controlEl);
+    if (hintText) {
+      const hint = document.createElement("div");
+      hint.className = "prism-dlg-hint";
+      hint.textContent = hintText;
+      box.appendChild(hint);
+    }
+    return box;
+  }
+
+  function openProviderDialog(existing) {
+    ensureDialogStyles();
+    const isEdit = Boolean(existing && existing.id);
+    const isPrimaryEdit = Boolean(existing && existing.primary);
+
+    const [nameVal, setNameVal] = createSignal(isEdit ? (existing.label || existing.id) : "");
+    const [idVal, setIdVal] = createSignal(isEdit ? existing.id : "");
+    let idTouched = isEdit;
+    const [upstreamVal, setUpstreamVal] = createSignal(isEdit ? (existing.upstream || "") : "");
+    const [protocolVal, setProtocolVal] = createSignal(isEdit ? (existing.protocol || "openai-compatible") : "openai-compatible");
+    const [apiKeyVal, setApiKeyVal] = createSignal("");
+    const [rpmVal, setRpmVal] = createSignal(isEdit && existing.limits?.rpm ? String(existing.limits.rpm) : "");
+    const [tpmVal, setTpmVal] = createSignal(isEdit && existing.limits?.tpm ? String(existing.limits.tpm) : "");
+    const [tpdVal, setTpdVal] = createSignal(isEdit && existing.limits?.tokensPerDay ? String(existing.limits.tokensPerDay) : "");
+    const [modelsText, setModelsText] = createSignal(isEdit && Array.isArray(existing.modelList) ? existing.modelList.join("\n") : "");
+    const [discovered, setDiscovered] = createSignal([]);
+    const [fetchingModels, setFetchingModels] = createSignal(false);
+    const [fetchNote, setFetchNote] = createSignal("");
+
+    const initAuto = isEdit && existing.autoConfig ? existing.autoConfig : null;
+    const [autoEnabled, setAutoEnabled] = createSignal(Boolean(initAuto));
+    const [autoIdVal, setAutoIdVal] = createSignal(initAuto?.id || "auto");
+    const [candidates, setCandidates] = createSignal(
+      initAuto && Array.isArray(initAuto.candidates) && initAuto.candidates.length
+        ? initAuto.candidates.map((c) => ({ model: c.model, weight: String(c.weight) }))
+        : [{ model: "", weight: "10" }, { model: "", weight: "5" }]
+    );
+
+    const [saving, setSaving] = createSignal(false);
+    const [errorMsg, setErrorMsg] = createSignal("");
+
+    const parseModels = () => [...new Set(modelsText().split(/[\n,]+/).map((s) => s.trim()).filter(Boolean))];
+    const toggleDiscoveredModel = (mid) => {
+      const cur = parseModels();
+      const next = cur.includes(mid) ? cur.filter((x) => x !== mid) : [...cur, mid];
+      setModelsText(next.join("\n"));
+    };
+
+    const buildBodyAndFooter = (close) => {
+      const form = document.createElement("div");
+      form.className = "prism-dlg-form";
+
+      // Identity row
+      const idRow = document.createElement("div");
+      idRow.className = "prism-dlg-grid2";
+      idRow.appendChild(makeFieldBlock("Display name", makeDialogInput({
+        label: "Display name",
+        placeholder: "e.g. OpenRouter, My OpenAI",
+        value: nameVal,
+        setValue: (v) => {
+          setNameVal(v);
+          if (!idTouched) setIdVal(slugifyProviderId(v));
+        },
+      })));
+      idRow.appendChild(makeFieldBlock("Provider ID", makeDialogInput({
+        label: "Provider ID",
+        placeholder: "e.g. openrouter",
+        value: idVal,
+        disabled: isEdit,
+        setValue: (v) => { idTouched = true; setIdVal(v); },
+      }), isEdit ? "ID cannot be changed after creation." : "Used as providerID/<model> in OpenCode."));
+      form.appendChild(idRow);
+
+      // Upstream URL
+      form.appendChild(makeFieldBlock("Upstream Base URL", makeDialogInput({
+        label: "Upstream Base URL",
+        type: "url",
+        placeholder: "https://api.openai.com/v1",
+        value: upstreamVal,
+        setValue: setUpstreamVal,
+      }), "Full base URL up to /v1 (e.g. https://openrouter.ai/api/v1)."));
+
+      // Protocol + API Key
+      const connRow = document.createElement("div");
+      connRow.className = "prism-dlg-grid2";
+      const protoWrap = document.createElement("div");
+      protoWrap.style.minWidth = "0";
+      if (typeof ui.Select === "function") {
+        insert(protoWrap, createComponent(ui.Select, {
+          label: "API Protocol",
+          options: PROTOCOL_OPTIONS,
+          get value() { return protocolVal(); },
+          onChange: (v) => setProtocolVal(v),
+        }));
+      } else {
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", "API Protocol");
+        sel.className = "prism-key-field";
+        for (const opt of PROTOCOL_OPTIONS) {
+          const o = document.createElement("option");
+          o.value = opt.value;
+          o.textContent = opt.label;
+          sel.appendChild(o);
+        }
+        createEffect(() => { sel.value = protocolVal(); });
+        sel.onchange = () => setProtocolVal(sel.value);
+        protoWrap.appendChild(sel);
+      }
+      connRow.appendChild(makeFieldBlock("API Protocol", protoWrap));
+      connRow.appendChild(makeFieldBlock(
+        isEdit ? "Add API key (optional)" : "API key (optional)",
+        makeDialogInput({
+          label: "API key",
+          type: "password",
+          placeholder: isEdit ? "leave blank to keep current keys" : "sk-… (saved to keys file)",
+          value: apiKeyVal,
+          setValue: setApiKeyVal,
+        }),
+        "Stored locally in the provider's keys file, never in opencode.json."
+      ));
+      form.appendChild(connRow);
+
+      // Custom limits
+      const limSection = document.createElement("div");
+      limSection.className = "prism-dlg-section";
+      const limGrid = document.createElement("div");
+      limGrid.className = "prism-dlg-grid3";
+      limGrid.appendChild(makeFieldBlock("RPM limit", makeDialogInput({
+        label: "RPM limit", placeholder: "e.g. 30 (blank = off)", value: rpmVal, setValue: setRpmVal,
+      })));
+      limGrid.appendChild(makeFieldBlock("TPM limit", makeDialogInput({
+        label: "TPM limit", placeholder: "e.g. 2000000", value: tpmVal, setValue: setTpmVal,
+      })));
+      limGrid.appendChild(makeFieldBlock("Tokens / day", makeDialogInput({
+        label: "Tokens per day", placeholder: "rolling 24h cap", value: tpdVal, setValue: setTpdVal,
+      })));
+      limSection.appendChild(limGrid);
+      form.appendChild(limSection);
+
+      // Models + live discovery
+      const modSection = document.createElement("div");
+      modSection.className = "prism-dlg-section";
+      const modHead = document.createElement("div");
+      modHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px";
+      const modTitle = document.createElement("span");
+      modTitle.className = "prism-dlg-label";
+      modTitle.textContent = "Models (registered in OpenCode picker)";
+      const fetchWrap = document.createElement("span");
+      insert(fetchWrap, createComponent(ui.Button, {
+        variant: "neutral",
+        size: "small",
+        type: "button",
+        get busy() { return fetchingModels(); },
+        get disabled() { return fetchingModels(); },
+        get children() { return fetchingModels() ? "Fetching…" : "Fetch models"; },
+        onClick: async () => {
+          setFetchNote("");
+          setFetchingModels(true);
+          try {
+            const res = await panel.gatewayModels({
+              gateway: isEdit ? existing.id : undefined,
+              upstream: upstreamVal().trim(),
+              apiKey: apiKeyVal().trim() || undefined,
+              protocol: protocolVal(),
+            });
+            const list = Array.isArray(res?.models) ? res.models : [];
+            setDiscovered(list);
+            setFetchNote(list.length ? `Found ${list.length} model(s). Click chips below to add/remove.` : "Upstream returned 0 models.");
+          } catch (e) {
+            setFetchNote("Fetch failed: " + ((e && e.message) || "unreachable"));
+          } finally {
+            setFetchingModels(false);
+          }
+        },
+      }));
+      modHead.append(modTitle, fetchWrap);
+      modSection.appendChild(modHead);
+
+      const ta = document.createElement("textarea");
+      ta.className = "prism-dlg-textarea";
+      ta.setAttribute("aria-label", "Model IDs");
+      ta.placeholder = "One model ID per line (or comma-separated), e.g.\ngpt-4.1\nclaude-sonnet-4-6";
+      createEffect(() => { if (ta.value !== modelsText()) ta.value = modelsText(); });
+      ta.oninput = () => setModelsText(ta.value);
+      modSection.appendChild(ta);
+
+      const fetchNoteEl = document.createElement("div");
+      fetchNoteEl.className = "prism-dlg-hint";
+      createEffect(() => {
+        fetchNoteEl.textContent = fetchNote() || "Saved providers are automatically exposed in OpenCode's model picker via this proxy.";
+      });
+      modSection.appendChild(fetchNoteEl);
+
+      const chipsBox = document.createElement("div");
+      chipsBox.className = "prism-dlg-chips";
+      createEffect(() => {
+        const list = discovered();
+        const selected = new Set(parseModels());
+        chipsBox.hidden = !list.length;
+        chipsBox.textContent = "";
+        if (!list.length) return;
+        const addAll = document.createElement("button");
+        addAll.type = "button";
+        addAll.className = "prism-dlg-chip";
+        addAll.textContent = `+ Add all (${list.length})`;
+        addAll.onclick = () => setModelsText([...new Set([...parseModels(), ...list])].join("\n"));
+        chipsBox.appendChild(addAll);
+        for (const mid of list.slice(0, 60)) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "prism-dlg-chip";
+          chip.textContent = mid;
+          if (selected.has(mid)) chip.setAttribute("data-selected", "true");
+          chip.onclick = () => toggleDiscoveredModel(mid);
+          chipsBox.appendChild(chip);
+        }
+      });
+      modSection.appendChild(chipsBox);
+      form.appendChild(modSection);
+
+      // Auto Router section
+      const arSection = document.createElement("div");
+      arSection.className = "prism-dlg-section";
+      const arToggleWrap = document.createElement("div");
+      if (typeof ui.Switch === "function") {
+        insert(arToggleWrap, createComponent(ui.Switch, {
+          label: "Enable Auto Router",
+          description: "Pick preferred models by weight (higher = more preferred) with automatic failover.",
+          get checked() { return autoEnabled(); },
+          onChange: (checked) => setAutoEnabled(Boolean(checked)),
+        }));
+      } else {
+        const lbl = document.createElement("label");
+        lbl.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:var(--font-weight-medium,530)";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        createEffect(() => { cb.checked = autoEnabled(); });
+        cb.onchange = () => setAutoEnabled(cb.checked);
+        lbl.append(cb, document.createTextNode("Enable Auto Router"));
+        arToggleWrap.appendChild(lbl);
+      }
+      arSection.appendChild(arToggleWrap);
+
+      const arBody = document.createElement("div");
+      arBody.style.cssText = "display:flex;flex-direction:column;gap:8px";
+      createEffect(() => { arBody.hidden = !autoEnabled(); });
+      arBody.appendChild(makeFieldBlock("Auto Router model ID", makeDialogInput({
+        label: "Auto Router alias",
+        placeholder: "auto",
+        value: autoIdVal,
+        setValue: setAutoIdVal,
+      }), "Higher weight = more preferred (e.g. 10 before 5). Fails over automatically if a model is down."));
+
+      const candListEl = document.createElement("div");
+      candListEl.style.cssText = "display:flex;flex-direction:column;gap:6px";
+      const renderCandidates = () => {
+        candListEl.textContent = "";
+        const rows = candidates();
+        rows.forEach((row, idx) => {
+          const line = document.createElement("div");
+          line.className = "prism-dlg-cand";
+          const mInput = document.createElement("input");
+          mInput.type = "text";
+          mInput.className = "prism-key-field";
+          mInput.placeholder = "model id (e.g. claude-sonnet-5)";
+          mInput.setAttribute("aria-label", `Candidate ${idx + 1} model`);
+          mInput.value = row.model;
+          mInput.oninput = () => { row.model = mInput.value; };
+          const wInput = document.createElement("input");
+          wInput.type = "number";
+          wInput.min = "1";
+          wInput.step = "1";
+          wInput.className = "prism-key-field";
+          wInput.placeholder = "weight";
+          wInput.setAttribute("aria-label", `Candidate ${idx + 1} weight`);
+          wInput.value = row.weight;
+          wInput.oninput = () => { row.weight = wInput.value; };
+          const delWrap = document.createElement("span");
+          insert(delWrap, createComponent(ui.Button, {
+            variant: "danger",
+            size: "small",
+            type: "button",
+            disabled: rows.length <= 1,
+            children: "×",
+            onClick: () => {
+              const next = candidates().filter((_, i) => i !== idx);
+              setCandidates(next.length ? next : [{ model: "", weight: "10" }]);
+              renderCandidates();
+            },
+          }));
+          line.append(mInput, wInput, delWrap);
+          candListEl.appendChild(line);
+        });
+      };
+      renderCandidates();
+      arBody.appendChild(candListEl);
+
+      const addCandWrap = document.createElement("div");
+      insert(addCandWrap, createComponent(ui.Button, {
+        variant: "ghost",
+        size: "small",
+        type: "button",
+        children: "+ Add candidate",
+        onClick: () => {
+          setCandidates([...candidates(), { model: "", weight: "1" }]);
+          renderCandidates();
+        },
+      }));
+      arBody.appendChild(addCandWrap);
+      arSection.appendChild(arBody);
+      form.appendChild(arSection);
+
+      const errEl = document.createElement("div");
+      errEl.className = "prism-dlg-error";
+      createEffect(() => {
+        errEl.textContent = errorMsg();
+        errEl.hidden = !errorMsg();
+      });
+      form.appendChild(errEl);
+
+      // Footer buttons
+      const footerEl = document.createElement("div");
+      footerEl.className = "prism-dlg-footer";
+
+      if (isEdit && !isPrimaryEdit) {
+        const delBtnWrap = document.createElement("span");
+        insert(delBtnWrap, createComponent(ui.Button, {
+          variant: "danger",
+          size: "small",
+          type: "button",
+          get disabled() { return saving(); },
+          children: "Delete provider",
+          onClick: async () => {
+            if (typeof dialogs?.confirm === "function") {
+              const ok = await dialogs.confirm({
+                title: `Delete ${existing.label || existing.id}?`,
+                description: "Removes this provider from the proxy and OpenCode's model picker. Usage logs on disk are kept.",
+                confirm: "Delete",
+                danger: true,
+              });
+              if (!ok) return;
+            }
+            setSaving(true);
+            setErrorMsg("");
+            try {
+              const res = await panel.gatewayDelete({ id: existing.id });
+              if (Array.isArray(res?.gateways)) setKnownGateways(res.gateways);
+              const nextPrimary = res?.gateways?.[0]?.id || "prism";
+              close();
+              switchGateway(nextPrimary);
+              toasts?.show?.({ title: `Deleted ${existing.label || existing.id}`, variant: "info" });
+            } catch (e) {
+              setErrorMsg((e && e.message) || "Delete failed");
+            } finally {
+              setSaving(false);
+            }
+          },
+        }));
+        footerEl.appendChild(delBtnWrap);
+      }
+
+      const rightBtns = document.createElement("div");
+      rightBtns.className = "prism-dlg-footer-right";
+      insert(rightBtns, createComponent(ui.Button, {
+        variant: "ghost",
+        size: "small",
+        type: "button",
+        children: "Cancel",
+        onClick: () => close(),
+      }));
+      insert(rightBtns, createComponent(ui.Button, {
+        variant: "contrast",
+        size: "small",
+        type: "button",
+        get busy() { return saving(); },
+        get disabled() { return saving(); },
+        get children() { return saving() ? "Saving…" : isEdit ? "Save changes" : "Add provider"; },
+        onClick: async () => {
+          setErrorMsg("");
+          const id = idVal().trim();
+          const upstream = upstreamVal().trim();
+          if (!id) { setErrorMsg("Provider ID is required."); return; }
+          if (!upstream) { setErrorMsg("Upstream Base URL is required."); return; }
+          const parseOptNum = (s, label) => {
+            const t = String(s || "").trim();
+            if (!t) return null;
+            const n = Number(t);
+            if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a non-negative number`);
+            return n;
+          };
+          let limits;
+          let models = null;
+          try {
+            limits = {
+              rpm: parseOptNum(rpmVal(), "RPM"),
+              tpm: parseOptNum(tpmVal(), "TPM"),
+              tokensPerDay: parseOptNum(tpdVal(), "Tokens / day"),
+            };
+            if (autoEnabled()) {
+              const cands = candidates()
+                .map((c) => ({ model: String(c.model || "").trim(), weight: Number(c.weight) }))
+                .filter((c) => c.model);
+              if (!cands.length) throw new Error("Add at least one Auto Router candidate model (or turn Auto Router off).");
+              for (const c of cands) {
+                if (!Number.isFinite(c.weight) || c.weight <= 0) throw new Error(`Candidate "${c.model}" needs a positive weight.`);
+              }
+              models = { auto: { id: autoIdVal().trim() || "auto", candidates: cands } };
+            }
+          } catch (e) {
+            setErrorMsg(e.message);
+            return;
+          }
+
+          setSaving(true);
+          try {
+            const res = await panel.gatewaySave({
+              id,
+              label: nameVal().trim() || id,
+              upstream,
+              protocol: protocolVal(),
+              apiKey: apiKeyVal().trim() || undefined,
+              limits,
+              modelList: parseModels(),
+              models,
+            });
+            if (Array.isArray(res?.gateways)) setKnownGateways(res.gateways);
+            close();
+            switchGateway(id);
+            toasts?.show?.({ title: isEdit ? `Saved ${nameVal().trim() || id}` : `Added ${nameVal().trim() || id}`, variant: "success" });
+          } catch (e) {
+            setErrorMsg((e && e.message) || "Could not save provider");
+          } finally {
+            setSaving(false);
+          }
+        },
+      }));
+      footerEl.appendChild(rightBtns);
+      return { form, footerEl };
+    };
+
+    const title = isEdit ? `Configure ${existing.label || existing.id}` : "Add custom provider";
+    const description = isEdit
+      ? "Update upstream URL, rate limits, registered models, or auto-router settings."
+      : "Route any OpenAI-compatible, Responses, or Anthropic-compatible API through the local proxy with rate limiting and auto-routing.";
+
+    if (typeof dialogs?.open === "function" && typeof ui.Dialog === "function") {
+      dialogs.open((dialog) => {
+        const { form, footerEl } = buildBodyAndFooter(() => dialog.close());
+        return createComponent(ui.Dialog, {
+          title,
+          description,
+          size: "normal",
+          children: form,
+          footer: footerEl,
+        });
+      });
+    } else {
+      const backdrop = document.createElement("div");
+      backdrop.className = "prism-dlg-backdrop";
+      backdrop.setAttribute("role", "dialog");
+      backdrop.setAttribute("aria-modal", "true");
+      backdrop.setAttribute("aria-label", title);
+      const card = document.createElement("div");
+      card.className = "prism-dlg-card";
+      const h = document.createElement("strong");
+      h.textContent = title;
+      h.style.fontSize = "15px";
+      const d = document.createElement("div");
+      d.className = "prism-dlg-hint";
+      d.textContent = description;
+      const close = () => backdrop.remove();
+      backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+      const { form, footerEl } = buildBodyAndFooter(close);
+      card.append(h, d, form, footerEl);
+      backdrop.appendChild(card);
+      document.body.appendChild(backdrop);
+    }
   }
 
   // ---- gateway tabs (auto-shown when >1 gateway is configured) ------------
@@ -388,29 +985,19 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       btn.title = `${g.label || g.id} (${g.routePrefix || "/v1"} -> ${g.upstream || ""})`;
       btn.onclick = () => {
         if (g.id === cur) return;
-        setActiveGw(g.id);
-        // Restore per-gateway view state & cached snapshot immediately
-        const vs = activeView();
-        win = vs.win;
-        ranges.toggleAttribute("data-animate", false);
-        ranges.style.setProperty("--range-index", WINDOWS.indexOf(win));
-        setKeyView(vs.keyView);
-        setKeysOpen(vs.keysOpen);
-        const c = cacheForActive();
-        data = c.data;
-        sessions = c.sessions;
-        keys = c.keys;
-        pins = c.pins;
-        slots = c.slots;
-        overflowActive = c.overflowActive;
-        keySig = "";
-        renderSessions();
-        renderKeys();
-        paint();
-        void refresh(true);
+        switchGateway(g.id);
       };
       gwBar.appendChild(btn);
     }
+    const addTabBtn = iconAction(() => "Add provider", {
+      icon: icons.plus || "plus",
+      label: "Add provider",
+      variant: "ghost",
+      size: "small",
+      onClick: () => openProviderDialog(null),
+    });
+    addTabBtn.style.marginLeft = "auto";
+    gwBar.appendChild(addTabBtn);
   });
 
   // ---- header -------------------------------------------------------------
@@ -525,7 +1112,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       keyFilterBox.remove();
       return;
     }
-    if (!keyFilterBox.parentNode) head.insertBefore(keyFilterBox, refreshBtn);
+    if (!keyFilterBox.parentNode) head.insertBefore(keyFilterBox, configBtn);
     const ids = ["all", ...keys.map((k) => String(k.index))];
     if (!ids.includes(keyView())) setKeyView("all");
     const sig = ids.join(",");
@@ -546,11 +1133,30 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   const [refreshing, setRefreshing] = createSignal(false);
+  const configBtn = iconAction(() => "Configure provider", {
+    icon: icons.sliders || "sliders",
+    label: "Configure provider",
+    variant: "ghost",
+    size: "small",
+    onClick: () => {
+      const list = knownGateways();
+      const curId = currentGwId() || list[0]?.id || "prism";
+      const found = list.find((g) => g.id === curId) || list[0] || { id: curId, label: headingText || "Prism usage", primary: true };
+      openProviderDialog(found);
+    },
+  });
+  const addProviderBtn = iconAction(() => "Add provider", {
+    icon: icons.plus || "plus",
+    label: "Add provider",
+    variant: "ghost",
+    size: "small",
+    onClick: () => openProviderDialog(null),
+  });
   const refreshBtn = iconAction(() => "Refresh usage", {
     icon: "refresh", label: "Refresh usage", variant: "ghost", size: "small",
     get busy() { return refreshing(); }, onClick: () => refresh(),
   });
-  head.appendChild(refreshBtn);
+  head.append(configBtn, addProviderBtn, refreshBtn);
   root.appendChild(head);
 
   const live = document.createElement("section");
@@ -1842,7 +2448,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 module.exports = {
   default: Plugin.define({
     i18n: { en: { title: "Prism usage", heading: "Usage" } },
-    icons: { pause: PAUSE_ICON_SVG, play: PLAY_ICON_SVG },
+    icons: { pause: PAUSE_ICON_SVG, play: PLAY_ICON_SVG, plus: PLUS_ICON_SVG, sliders: SLIDERS_ICON_SVG },
     setup(ctx) {
       // Only used now to build the key-reveal URL: that one route deliberately
       // stays raw HTTP, loopback-restricted, and off the RPC surface, so it only
@@ -1875,6 +2481,22 @@ module.exports = {
         return `${baseOrigin}/gw/${encodeURIComponent(gwId)}${route}`;
       };
       const panel = {
+        gateways: () => ctx.client.rpc(panelRpc).gateways({}).catch(() => httpJson(`${baseOrigin}/gateways`)),
+        gatewaySave: (payload) => {
+          const body = payload || {};
+          return ctx.client.rpc(panelRpc).gatewaySave(body)
+            .catch(() => httpJson(`${baseOrigin}/gateways`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+        },
+        gatewayDelete: (payload) => {
+          const body = payload || {};
+          return ctx.client.rpc(panelRpc).gatewayDelete(body)
+            .catch(() => httpJson(`${baseOrigin}/gateways/${encodeURIComponent(body.id || "")}`, { method: "DELETE" }));
+        },
+        gatewayModels: (payload) => {
+          const body = payload || {};
+          return ctx.client.rpc(panelRpc).gatewayModels(body)
+            .catch(() => httpJson(`${baseOrigin}/gateways/discover`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+        },
         usage: (input) => {
           const arg = input && input.gateway ? { gateway: input.gateway } : {};
           return ctx.client.rpc(panelRpc).usage(arg).catch(() => httpJson(gwUrl("/usage", arg.gateway)));
@@ -1957,7 +2579,20 @@ module.exports = {
         show(input) {
           const session = input.session;
           const provider = session.server.data.session.get(session.id)?.model?.providerID;
-          return ctx.list(providers).find((entry) => entry.id === provider)?.show(input);
+          const registered = ctx.list(providers).find((entry) => entry.id === provider);
+          if (registered) return registered.show(input);
+          // Dynamically created UI gateways get the retry pill immediately too.
+          const gw = knownGateways().find((g) => g.id === provider);
+          if (!gw) return undefined;
+          const st = gw.primary ? proxyStatus() : statusSignalFor(gw.id)[0]();
+          const retry = st?.sessions?.[session.id];
+          if (!retry) return undefined;
+          return {
+            label: `Retrying · HTTP ${retry.status}`,
+            icon: "status",
+            tone: "warning",
+            title: `${retry.model || "Request"} · HTTP ${retry.status} · retry ${retry.retries}`,
+          };
         },
       };
       ctx.provide(Contract.define("prism.working"), working);
@@ -2036,7 +2671,7 @@ module.exports = {
             const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
             const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
             return info;
-          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary, icons: ctx.icons });
+          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary, icons: ctx.icons, dialogs: ctx.dialogs, toasts: ctx.toasts });
         },
       });
 

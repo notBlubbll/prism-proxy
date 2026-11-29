@@ -231,11 +231,33 @@ server, so the package must be installed on the Desktop machine too — with
 plugin's RPC on the session's own server, not a hard-coded `127.0.0.1`, so it
 works when the panel and the proxy are on different machines.
 
-## Multiple gateways, custom limits, and auto router
+## Multiple gateways, custom providers UI, limits, and auto router
 
-You can manage more than one upstream provider/gateway from the same plugin
-instance by adding `options.gateways` in `opencode.json` (or
-`PRISM_PROXY_GATEWAYS` as a JSON array when running standalone):
+You can use this plugin as a **universal local proxy** for any custom
+OpenAI-compatible, OpenAI Responses, or Anthropic-compatible provider — either
+directly from the Desktop panel UI or via `options.gateways` in `opencode.json`:
+
+### Managing providers from the Desktop UI (no `opencode.json` edit required)
+
+Click the **`+` (Add provider)** or **sliders (Configure provider)** icon in the
+panel header to add, edit, or delete custom providers live:
+
+- Configure **Display name**, **Provider ID**, **Upstream Base URL**, **API
+  Protocol** (`openai-compatible`, `openai-responses`, or
+  `anthropic-compatible`), an optional **API key** (stored locally in
+  `keys.<id>.json`), custom **RPM / TPM / Tokens per day** limits, **Model IDs**
+  (with a live **Fetch models** button that queries `<upstream>/models`), and an
+  optional **Auto Router** with weighted preference & failover.
+- Providers created in the UI are saved to `gateways.json` next to `keys.json`
+  (git-ignored) and **automatically registered into OpenCode's model picker**
+  via `ctx.provider.transform` + `ctx.provider.reload()` pointing at
+  `http://127.0.0.1:17334/gw/<id>/v1` — no manual `opencode.json` provider block
+  or restart required.
+
+### Static configuration (`options.gateways`)
+
+You can also pre-declare providers in `opencode.json` (or `PRISM_PROXY_GATEWAYS`
+as a JSON array when running standalone):
 
 ```jsonc
 {
