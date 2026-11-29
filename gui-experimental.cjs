@@ -201,10 +201,26 @@ function money(n) {
   return "$" + v.toFixed(2);
 }
 
-const BORDER = "1px solid rgba(127,127,127,.18)";
+const BORDER = "1px solid var(--v2-border-border-muted)";
+const PAUSE_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M4 3h2.5v10H4zm5.5 0H12v10H9.5z"/></svg>';
+const PLAY_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.3v9.4L12.4 8z"/></svg>';
+
+// Per-gateway UI state so switching between provider tabs preserves each
+// provider's selected time range, key filter, disclosure state, and expansions.
+const gatewayViewState = new Map();
+function viewStateFor(gwId) {
+  const key = gwId || "__primary__";
+  let st = gatewayViewState.get(key);
+  if (!st) {
+    st = { win: "24u", keyView: "all", keysOpen: false, expandedAgents: new Set(), expandedMetrics: new Set() };
+    gatewayViewState.set(key, st);
+  }
+  return st;
+}
 
 function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel, gwOpts = {}) {
   const initialGwId = gwOpts.gatewayId || null;
+  const icons = gwOpts.icons || {};
   const [activeGw, setActiveGw] = createSignal(initialGwId);
   const currentGwId = () => activeGw();
   const isPrimaryGw = () => {
@@ -227,6 +243,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (isPrimaryGw()) setProxyStatus(val);
     else statusSignalFor(id)[1](val);
   };
+  const activeView = () => viewStateFor(isPrimaryGw() ? null : currentGwId());
   const sessionId = () => {
     try { return typeof getSessionId === "function" ? getSessionId() : null; } catch { return null; }
   };
@@ -236,8 +253,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const root = document.createElement("div");
   root.style.cssText = [
     "padding:14px",
-    "font-family:inherit;font-size:12px;line-height:1.5",
-    "color:inherit",
+    "font-family:var(--v2-font-family-sans,inherit)",
+    "font-size:var(--font-size-small,13px)",
+    "line-height:1.5",
+    "color:var(--v2-text-text-base,inherit)",
     "height:100%",
     "overflow:auto",
     "box-sizing:border-box",
@@ -253,12 +272,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     "cursor:auto",
   ].join(";");
   root.className = "prism-usage-panel";
+  const bodyId = "prism-panel-body-" + crypto.randomUUID();
   const style = document.createElement("style");
   style.textContent = `
     .prism-usage-panel > * { min-inline-size:0; }
     .prism-usage-panel .prism-table-scroll { overflow-x:auto; flex:none; }
-    .prism-usage-panel .prism-icon-action { width:28px; height:28px; padding:0; display:inline-grid; place-items:center; color:inherit; background:transparent; border:0; border-radius:4px; cursor:pointer; }
-    .prism-usage-panel .prism-icon-action:hover { background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
     .prism-usage-panel .prism-title-toggle,.prism-usage-panel .prism-compact-forecast,.prism-usage-panel .prism-more-columns { display:none; }
     @container prism-panel (max-width:760px) {
       .prism-models:not([data-full]) :is(td,th):is(:nth-child(3),:nth-child(4),:nth-child(6),:nth-child(7),:nth-child(8),:nth-child(9)) { display:none; }
@@ -268,19 +286,19 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       .prism-usage-panel .prism-more-columns { display:inline-flex; align-self:flex-start; }
       .prism-sessions :is(table,tbody,tr:not(.prism-session-row)),.prism-sessions .prism-group-cell { display:block; min-width:0; }
       .prism-sessions .prism-session-head { display:none !important; }
-      .prism-session-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; border-bottom:1px solid var(--border-weak-base,rgba(127,127,127,.18)); padding-block:4px; }
+      .prism-session-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; border-bottom:1px solid var(--v2-border-border-muted); padding-block:4px; }
       .prism-session-row > td { min-width:0; padding:0 4px !important; border:0 !important; }
       .prism-session-name { grid-area:1/1; max-width:none !important; }
       .prism-session-action { grid-area:1/2; }
       .prism-session-state { grid-area:2/1/auto/-1; white-space:normal !important; overflow-wrap:anywhere; }
-      .prism-usage-panel .prism-compact-forecast { display:inline; opacity:.75; }
+      .prism-usage-panel .prism-compact-forecast { display:inline; color:var(--v2-text-text-muted); }
       .prism-session-name:has(.prism-title-toggle) > .prism-title { display:none; }
       .prism-usage-panel .prism-title-toggle { display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:start; font:inherit; color:inherit; border:0; background:transparent; padding:3px 0; cursor:pointer; }
-      .prism-title-toggle::before { content:'›'; display:inline-block; margin-inline-end:6px; }
+      .prism-title-toggle::before { content:'›'; display:inline-block; margin-inline-end:6px; color:var(--v2-text-text-muted); }
       .prism-title-toggle[aria-expanded=true]::before { transform:rotate(90deg); }
       .prism-session-row > [data-metric] { display:none; }
       .prism-session-row[data-expanded] > [data-metric] { display:block; grid-column:1/-1; text-align:start !important; max-width:none !important; white-space:normal !important; overflow-wrap:anywhere; }
-      .prism-session-row [data-metric]::before { content:attr(data-metric) ': '; opacity:.7; }
+      .prism-session-row [data-metric]::before { content:attr(data-metric) ': '; color:var(--v2-text-text-muted); }
     }
     .prism-usage-panel .prism-unused { flex:none; }
     .prism-usage-panel .prism-unused-list { --row-height:2em; max-block-size:calc(7 * var(--row-height)); overflow-y:auto; list-style:none; margin:0; padding:0; }
@@ -295,28 +313,37 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-live-rates { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px 16px; }
     .prism-usage-panel .prism-rate { display:grid; grid-template-columns:auto 1fr; align-items:baseline; gap:3px 6px; }
     .prism-usage-panel .prism-rate span:last-of-type { text-align:end; font-variant-numeric:tabular-nums; }
-    .prism-usage-panel .prism-rate-track { position:relative; grid-column:1/-1; height:4px; overflow:hidden; border-radius:2px; background:color-mix(in srgb,currentColor 13%,transparent); }
+    .prism-usage-panel .prism-rate-track { position:relative; grid-column:1/-1; height:4px; overflow:hidden; border-radius:var(--radius-sm,4px); background:var(--v2-background-bg-layer-02); }
     .prism-usage-panel .prism-rate-track::after { content:""; position:absolute; inset:0; background:currentColor; transform-origin:left center; transform:scaleX(var(--rate-fill,0)); }
     .prism-usage-panel .prism-rate-track meter { position:absolute; width:1px; height:1px; clip-path:inset(50%); }
     @media (prefers-reduced-motion:no-preference) {
       .prism-usage-panel .prism-rate-track::after { transition:transform 240ms cubic-bezier(.22,1,.36,1); }
     }
     .prism-usage-panel .prism-ranges { position:relative; display:inline-grid; grid-auto-flow:column; grid-auto-columns:1fr; }
-    .prism-usage-panel .prism-ranges::after { content:""; position:absolute; pointer-events:none; left:0; bottom:0; width:calc(100% / var(--range-count)); height:2px; background:currentColor; border-radius:2px; transform:translateX(calc(var(--range-index,0) * 100%)) scaleX(.52); }
+    .prism-usage-panel .prism-ranges::after { content:""; position:absolute; pointer-events:none; left:0; bottom:0; width:calc(100% / var(--range-count)); height:2px; background:currentColor; border-radius:var(--radius-sm,4px); transform:translateX(calc(var(--range-index,0) * 100%)) scaleX(.52); }
     @media (prefers-reduced-motion:no-preference) {
       .prism-usage-panel .prism-ranges[data-animate]::after { transition:transform 160ms cubic-bezier(.22,1,.36,1); }
     }
-    .prism-usage-panel .prism-range, .prism-usage-panel .prism-key-heading { font:inherit; color:inherit; border:none; border-radius:4px; background:transparent; cursor:pointer; }
-    .prism-usage-panel .prism-range { padding:4px 6px; white-space:nowrap; color:var(--text-weak,inherit); }
-    .prism-usage-panel .prism-key-heading:hover { background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
-    .prism-usage-panel .prism-range:hover, .prism-usage-panel .prism-range[aria-pressed="true"] { color:inherit; }
-    .prism-usage-panel :is(button,input,select):focus-visible { outline:2px solid var(--border-focus,currentColor); outline-offset:1px; }
-    .prism-usage-panel .prism-key-heading { display:flex; align-items:center; gap:6px; padding:5px 4px; text-align:start; font-weight:600; }
-    .prism-usage-panel .prism-gateways { display:flex; align-items:center; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--border-weak-base,rgba(127,127,127,.18)); padding-bottom:6px; }
-    .prism-usage-panel .prism-gw-tab { font:inherit; color:var(--text-weak,inherit); background:transparent; border:1px solid transparent; border-radius:5px; padding:3px 8px; cursor:pointer; white-space:nowrap; }
-    .prism-usage-panel .prism-gw-tab:hover { color:inherit; background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
-    .prism-usage-panel .prism-gw-tab[aria-selected="true"] { color:inherit; font-weight:600; border-color:var(--border-weak-base,rgba(127,127,127,.28)); background:var(--surface-base-hover,color-mix(in srgb,currentColor 8%,transparent)); }
-    .prism-usage-panel .prism-autorouter { font-size:11px; padding:6px 8px; border:1px solid var(--border-weak-base,rgba(127,127,127,.18)); border-radius:6px; display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; }
+    .prism-usage-panel .prism-range, .prism-usage-panel .prism-key-heading { font:inherit; color:inherit; border:none; border-radius:var(--radius-sm,4px); background:transparent; cursor:pointer; }
+    .prism-usage-panel .prism-range { padding:4px 6px; white-space:nowrap; color:var(--v2-text-text-muted); }
+    .prism-usage-panel .prism-key-heading:hover { background:var(--v2-overlay-simple-overlay-hover); }
+    .prism-usage-panel .prism-range:hover, .prism-usage-panel .prism-range[aria-pressed="true"] { color:var(--v2-text-text-base); }
+    .prism-usage-panel :is(button,input,select):focus-visible { outline:2px solid var(--v2-border-border-focus); outline-offset:1px; }
+    .prism-usage-panel .prism-key-heading { display:flex; align-items:center; gap:6px; padding:5px 4px; text-align:start; font-weight:var(--font-weight-medium,530); }
+    .prism-usage-panel .prism-gateways { position:relative; display:flex; align-items:center; gap:2px; overflow-x:auto; scrollbar-width:none; border-bottom:1px solid var(--v2-border-border-muted); padding-bottom:2px; flex:none; }
+    .prism-usage-panel .prism-gateways::-webkit-scrollbar { display:none; }
+    .prism-usage-panel .prism-gw-tab { position:relative; font:inherit; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); background:transparent; border:0; border-radius:var(--radius-sm,4px); padding:5px 8px; cursor:pointer; white-space:nowrap; }
+    .prism-usage-panel .prism-gw-tab:hover { color:var(--v2-text-text-base); background:var(--v2-overlay-simple-overlay-hover); }
+    .prism-usage-panel .prism-gw-tab[aria-selected="true"] { color:var(--v2-text-text-base); }
+    .prism-usage-panel .prism-gw-tab[aria-selected="true"]::after { content:""; position:absolute; left:8px; right:8px; bottom:-2px; height:2px; background:currentColor; border-radius:var(--radius-sm,4px); }
+    .prism-usage-panel .prism-autorouter { font-size:11px; padding:7px 10px; background:var(--v2-background-bg-layer-01); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); display:flex; flex-wrap:wrap; gap:4px 8px; align-items:baseline; }
+    .prism-usage-panel .prism-autorouter[data-fallback="true"] { background:var(--v2-state-bg-warning); border-color:var(--v2-state-border-warning); }
+    .prism-usage-panel .prism-autorouter-reason { color:var(--v2-state-fg-warning); font-weight:var(--font-weight-medium,530); }
+    .prism-usage-panel .prism-key-pin[data-pinned="true"] button, .prism-usage-panel button.prism-key-pin[data-pinned="true"] { background:var(--v2-state-bg-success); border:1px solid var(--v2-state-border-success); color:var(--v2-state-fg-success); }
+    .prism-usage-panel .prism-key-field { width:100%; box-sizing:border-box; height:28px; padding:0 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:transparent; color:var(--v2-text-text-base); font:inherit; font-variant-numeric:tabular-nums; }
+    .prism-usage-panel .prism-key-field:disabled { color:var(--v2-text-text-muted); }
+    .prism-usage-panel .prism-key-cell { display:flex; min-width:0; }
+    .prism-usage-panel .prism-key-cell > * { width:100%; justify-content:center; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -330,12 +357,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   // ---- gateway tabs (auto-shown when >1 gateway is configured) ------------
+  // Removed outright when <=1 gateway exists (same precedent as renderKeyFilter)
+  // so single-provider setups see zero extra chrome.
   const gwBar = document.createElement("div");
   gwBar.className = "prism-gateways";
   gwBar.setAttribute("role", "tablist");
   gwBar.setAttribute("aria-label", "Configured providers");
-  gwBar.hidden = true;
-  root.appendChild(gwBar);
   let gwBarSig = "";
   createEffect(() => {
     const list = knownGateways();
@@ -344,25 +371,31 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (sig === gwBarSig) return;
     gwBarSig = sig;
     if (list.length <= 1) {
-      gwBar.hidden = true;
+      gwBar.remove();
       gwBar.textContent = "";
       return;
     }
-    gwBar.hidden = false;
+    if (!gwBar.parentNode) root.insertBefore(gwBar, style.nextSibling);
     gwBar.textContent = "";
     for (const g of list) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.role = "tab";
+      btn.setAttribute("role", "tab");
       btn.className = "prism-gw-tab";
       btn.textContent = g.label || g.id;
       btn.setAttribute("aria-selected", String(g.id === cur));
+      btn.setAttribute("aria-controls", bodyId);
       btn.title = `${g.label || g.id} (${g.routePrefix || "/v1"} -> ${g.upstream || ""})`;
       btn.onclick = () => {
         if (g.id === cur) return;
         setActiveGw(g.id);
-        heading.textContent = g.label || g.id;
-        // Load cached snapshot for the newly selected gateway right away
+        // Restore per-gateway view state & cached snapshot immediately
+        const vs = activeView();
+        win = vs.win;
+        ranges.toggleAttribute("data-animate", false);
+        ranges.style.setProperty("--range-index", WINDOWS.indexOf(win));
+        setKeyView(vs.keyView);
+        setKeysOpen(vs.keysOpen);
         const c = cacheForActive();
         data = c.data;
         sessions = c.sessions;
@@ -382,22 +415,24 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   // ---- header -------------------------------------------------------------
   const head = document.createElement("div");
+  head.id = bodyId;
   head.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap";
 
   const heading = document.createElement("div");
   heading.textContent = headingText || "Usage";
-  heading.style.cssText = "font-weight:650;font-size:13px;letter-spacing:.01em";
+  heading.style.cssText = "font-weight:var(--font-weight-bold,670);font-size:var(--font-size-small,13px);letter-spacing:.01em";
   head.appendChild(heading);
   const pacing = document.createElement("span");
   // Base wrapping on the available panel width, never on the changing countdown text.
-  pacing.style.cssText = "flex:1 1 8rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:var(--text-weak,inherit);font-variant-numeric:tabular-nums";
+  pacing.style.cssText = "flex:1 1 8rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:var(--v2-text-text-muted);font-variant-numeric:tabular-nums";
   head.appendChild(pacing);
 
-  let win = "24u";
+  let win = activeView().win;
   const buttons = {};
   const ranges = document.createElement("div");
   ranges.className = "prism-ranges";
   ranges.style.setProperty("--range-count", WINDOWS.length);
+  ranges.style.setProperty("--range-index", WINDOWS.indexOf(win));
   ranges.setAttribute("role", "group");
   ranges.setAttribute("aria-label", "Usage time range");
   head.appendChild(ranges);
@@ -411,6 +446,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     b.onclick = (event) => {
       if (win === w) return;
       win = w;
+      activeView().win = w;
       ranges.toggleAttribute("data-animate", event.detail > 0);
       ranges.style.setProperty("--range-index", WINDOWS.indexOf(w));
       paint();
@@ -420,7 +456,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   // Key filter next to the window pills: "all" (combined, the default) or one key.
-  const [keyView, setKeyView] = createSignal("all");
+  const [keyView, setKeyViewSignal] = createSignal(activeView().keyView);
+  const setKeyView = (v) => { activeView().keyView = v; setKeyViewSignal(v); };
   const waitLabels = {
     "session-budget": "Saving room for sessions",
     "rpm-pacing": "Spacing requests · RPM", "tpm-pacing": "Spacing requests · TPM",
@@ -461,15 +498,26 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     }
   });
   const keyFilterBox = document.createElement("span");
-  keyFilterBox.style.cssText = "display:inline-flex;gap:4px;margin-left:6px;padding-left:8px;border-left:" + BORDER;
-  const keySelect = document.createElement("select");
-  keySelect.setAttribute("aria-label", "Usage for key");
-  keySelect.style.cssText = [
-    "padding:3px 8px", "border-radius:999px", "border:1px solid rgba(127,127,127,.3)",
-    "background:transparent", "color:inherit", "cursor:pointer", "font:inherit", "line-height:1.5",
-  ].join(";");
-  keySelect.onchange = () => { setKeyView(keySelect.value); paint(); };
-  keyFilterBox.appendChild(keySelect);
+  keyFilterBox.style.cssText = "display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding-left:8px;border-left:" + BORDER;
+  const [keyOptions, setKeyOptions] = createSignal([{ value: "all", label: "All keys" }]);
+  let keySelectFallback = null;
+  if (typeof ui.Select === "function") {
+    insert(keyFilterBox, createComponent(ui.Select, {
+      label: "Usage for key",
+      get options() { return keyOptions(); },
+      get value() { return keyView(); },
+      onChange: (v) => { setKeyView(v); paint(); },
+    }));
+  } else {
+    keySelectFallback = document.createElement("select");
+    keySelectFallback.setAttribute("aria-label", "Usage for key");
+    keySelectFallback.style.cssText = [
+      "padding:3px 8px", "border-radius:var(--radius-md,6px)", "border:" + BORDER,
+      "background:transparent", "color:var(--v2-text-text-base)", "cursor:pointer", "font:inherit", "line-height:1.5",
+    ].join(";");
+    keySelectFallback.onchange = () => { setKeyView(keySelectFallback.value); paint(); };
+    keyFilterBox.appendChild(keySelectFallback);
+  }
   let keyOptionsSig = "";
   function renderKeyFilter() {
     if (keys.length < 2) {
@@ -483,15 +531,18 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const sig = ids.join(",");
     if (sig !== keyOptionsSig) {
       keyOptionsSig = sig;
-      keySelect.textContent = "";
-      for (const id of ids) {
-        const o = document.createElement("option");
-        o.value = id;
-        o.textContent = id === "all" ? "all keys" : "key " + id;
-        keySelect.appendChild(o);
+      setKeyOptions(ids.map((id) => ({ value: id, label: id === "all" ? "All keys" : "Key " + id })));
+      if (keySelectFallback) {
+        keySelectFallback.textContent = "";
+        for (const id of ids) {
+          const o = document.createElement("option");
+          o.value = id;
+          o.textContent = id === "all" ? "All keys" : "Key " + id;
+          keySelectFallback.appendChild(o);
+        }
       }
     }
-    keySelect.value = keyView();
+    if (keySelectFallback) keySelectFallback.value = keyView();
   }
 
   const [refreshing, setRefreshing] = createSignal(false);
@@ -506,6 +557,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   live.setAttribute("aria-label", "Live rate limits");
   const caption = document.createElement("strong");
   caption.textContent = "Live rate limits";
+  caption.style.cssText = "font-size:11px;font-weight:var(--font-weight-medium,530);letter-spacing:.04em;text-transform:uppercase;color:var(--v2-text-text-muted);display:block;margin-bottom:4px";
   const rates = document.createElement("div");
   rates.className = "prism-live-rates";
   live.append(caption, rates);
@@ -657,19 +709,23 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const ar = activeStatus()?.autoRouter;
     if (!ar || !ar.active) {
       autoRouterBox.hidden = true;
+      autoRouterBox.removeAttribute("data-fallback");
       autoRouterBox.textContent = "";
       return;
     }
     autoRouterBox.hidden = false;
+    if (ar.reason) autoRouterBox.setAttribute("data-fallback", "true");
+    else autoRouterBox.removeAttribute("data-fallback");
     autoRouterBox.textContent = "";
     const label = document.createElement("strong");
+    label.style.fontWeight = "var(--font-weight-medium,530)";
     label.textContent = `Auto router (${ar.id || "auto"}):`;
     const activeSpan = document.createElement("span");
     activeSpan.textContent = `using ${displayModel(ar.active)}`;
     autoRouterBox.append(label, activeSpan);
     if (ar.reason) {
       const reasonSpan = document.createElement("span");
-      reasonSpan.style.opacity = ".75";
+      reasonSpan.className = "prism-autorouter-reason";
       reasonSpan.textContent = `(${ar.reason})`;
       autoRouterBox.appendChild(reasonSpan);
     }
@@ -691,17 +747,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const card = document.createElement("div");
     card.style.cssText = [
       "padding:9px 11px",
-      "border-radius:9px",
-      "background:rgba(127,127,127,.08)",
+      "border-radius:var(--radius-md,6px)",
+      "background:var(--v2-background-bg-layer-01)",
       "border:" + BORDER,
       "min-width:0",
     ].join(";");
     const k = document.createElement("div");
     k.textContent = label;
-    k.style.cssText = "font-size:10px;letter-spacing:.06em;text-transform:uppercase;opacity:.55";
+    k.style.cssText = "font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--v2-text-text-muted)";
     const v = document.createElement("div");
     v.textContent = "—";
-    v.style.cssText = "font-size:16px;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums;white-space:nowrap";
+    v.style.cssText = "font-size:16px;font-weight:var(--font-weight-bold,670);margin-top:3px;font-variant-numeric:tabular-nums;white-space:nowrap";
     card.appendChild(k);
     card.appendChild(v);
     cards.appendChild(card);
@@ -714,31 +770,53 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const modelScroll = document.createElement('div');
   modelScroll.className = 'prism-models prism-table-scroll';
   modelScroll.appendChild(table);
-  const columnsButton = document.createElement('button');
-  columnsButton.className = 'prism-range prism-more-columns';
-  columnsButton.type = 'button';
-  columnsButton.textContent = 'Show all columns';
-  columnsButton.setAttribute('aria-expanded','false');
-  columnsButton.onclick = () => {
-    const full = modelScroll.toggleAttribute('data-full');
-    columnsButton.textContent = full ? 'Show fewer columns' : 'Show all columns';
-    columnsButton.setAttribute('aria-expanded', String(full));
-  };
-  root.append(modelScroll, columnsButton);
+  const [fullColumns, setFullColumns] = createSignal(false);
+  const columnsSlot = document.createElement("div");
+  columnsSlot.className = "prism-more-columns";
+  insert(columnsSlot, createComponent(ui.Button, {
+    variant: "ghost",
+    size: "small",
+    type: "button",
+    get children() { return fullColumns() ? "Show fewer columns" : "Show all columns"; },
+    onClick: () => {
+      const full = modelScroll.toggleAttribute("data-full");
+      setFullColumns(full);
+      const btn = columnsSlot.querySelector("button");
+      if (btn) btn.setAttribute("aria-expanded", String(full));
+    },
+  }));
+  const initColBtn = columnsSlot.querySelector("button");
+  if (initColBtn) initColBtn.setAttribute("aria-expanded", "false");
+  root.append(modelScroll, columnsSlot);
 
   const unused = document.createElement("details");
   unused.className = "prism-unused";
   const unusedHeading = document.createElement("summary");
   unusedHeading.textContent = "Unused models";
-  unusedHeading.style.cssText = "cursor:pointer;font-weight:600";
+  unusedHeading.style.cssText = "cursor:pointer;font-weight:var(--font-weight-medium,530)";
   const tools = document.createElement("div");
   tools.style.cssText = "display:flex;gap:8px;align-items:center;margin:8px 0";
-  const search = document.createElement("input");
-  search.type = "search";
-  search.placeholder = "Search unused models…";
-  search.setAttribute("aria-label", "Search unused models");
-  search.style.cssText = "min-width:0;flex:1;font:inherit;color:inherit;background:transparent;border:" + BORDER + ";border-radius:5px;padding:4px 8px";
-  tools.appendChild(search);
+  const [searchQuery, setSearchQuery] = createSignal("");
+  const searchWrap = document.createElement("div");
+  searchWrap.style.cssText = "min-width:0;flex:1";
+  if (typeof ui.TextInput === "function") {
+    insert(searchWrap, createComponent(ui.TextInput, {
+      type: "search",
+      label: "Search unused models",
+      placeholder: "Search unused models…",
+      get value() { return searchQuery(); },
+      onInput: (v) => { setSearchQuery(v); showUnused(); },
+    }));
+  } else {
+    const search = document.createElement("input");
+    search.type = "search";
+    search.placeholder = "Search unused models…";
+    search.setAttribute("aria-label", "Search unused models");
+    search.className = "prism-key-field";
+    search.oninput = () => { setSearchQuery(search.value); showUnused(); };
+    searchWrap.appendChild(search);
+  }
+  tools.appendChild(searchWrap);
   const [syncing, setSyncing] = createSignal(false);
   insert(tools, createComponent(ui.Button, {
     children: "Sync models", size: "small", variant: "ghost", type: "button",
@@ -746,6 +824,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }));
   const catalogNote = document.createElement("div");
   catalogNote.setAttribute("role", "status");
+  catalogNote.style.cssText = "color:var(--v2-text-text-muted);font-size:11px";
   const unusedList = document.createElement("ul");
   unusedList.className = "prism-unused-list";
   unusedList.setAttribute("aria-label", "Unused model results");
@@ -761,7 +840,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const ids = catalog && usedIds ? catalog.filter(id => !usedIds.has(id)) : null;
     unusedHeading.textContent = ids ? `Unused models (${ids.length})` : "Unused models";
     if (!unused.open) return;
-    const query = search.value.trim().toLowerCase();
+    const query = searchQuery().trim().toLowerCase();
     const matches = (ids || []).filter(id => `${id} ${displayModel(id)}`.toLowerCase().includes(query));
     const notes = [];
     if (catalogError) notes.push(catalog ? "Sync failed. Showing last synced catalog." : "Model catalog unavailable.");
@@ -779,13 +858,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       name.textContent = id;
       name.title = id;
       const count = document.createElement("span");
-      count.style.whiteSpace = "nowrap";
+      count.style.cssText = "white-space:nowrap;color:var(--v2-text-text-muted)";
       count.textContent = "0 requests";
       item.append(name, count);
       return item;
     }));
   }
-  search.oninput = unused.ontoggle = showUnused;
+  unused.ontoggle = showUnused;
   const catalogAbort = new AbortController();
   async function syncCatalog() {
     if (syncing() || catalogAbort.signal.aborted) return;
@@ -804,7 +883,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   const footer = document.createElement("div");
-  footer.style.cssText = "margin-top:auto;padding-top:6px;opacity:.5;font-size:11px";
+  footer.style.cssText = "margin-top:auto;padding-top:6px;color:var(--v2-text-text-faint);font-size:11px";
   root.appendChild(footer);
 
   // ---- sessions ------------------------------------------------------------
@@ -815,7 +894,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   sessionsBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
   const sessionsHead = document.createElement("div");
   sessionsHead.textContent = "Sessions";
-  sessionsHead.style.cssText = "font-size:11px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;opacity:.55";
+  sessionsHead.style.cssText = "font-size:11px;font-weight:var(--font-weight-medium,530);letter-spacing:.04em;text-transform:uppercase;color:var(--v2-text-text-muted)";
   const sessionsList = document.createElement("div");
   sessionsList.style.cssText = "display:flex;flex-direction:column;gap:3px";
   sessionsBox.appendChild(sessionsHead);
@@ -825,7 +904,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const errorsBox = document.createElement("details");
   errorsBox.className = "prism-unused";
   const errorsHeading = document.createElement("summary");
-  errorsHeading.style.cursor = "pointer";
+  errorsHeading.style.cssText = "cursor:pointer;font-weight:var(--font-weight-medium,530)";
   const errorsList = document.createElement("ul");
   errorsList.className = "prism-unused-list";
   errorsBox.append(errorsHeading, errorsList);
@@ -845,28 +924,29 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       return row;
     }));
   });
-  const expandedAgents = new Set();
-  const expandedMetrics = new Set();
   const controlNote = document.createElement('div');
   controlNote.setAttribute('role','status');
+  controlNote.style.cssText = "color:var(--v2-text-text-muted);font-size:11px";
   sessionsBox.appendChild(controlNote);
 
   function renderSessions() {
+    const expandedAgents = activeView().expandedAgents;
+    const expandedMetrics = activeView().expandedMetrics;
     const focusedGroup = sessionsList.contains(document.activeElement) && document.activeElement.dataset.agentGroup;
-    const focusedAction = sessionsList.contains(document.activeElement) && document.activeElement.dataset.sessionControl;
+    const focusedAction = sessionsList.contains(document.activeElement) && (document.activeElement.dataset.sessionControl || document.activeElement.closest("[data-session-control]")?.dataset.sessionControl);
     const focusedTitle = sessionsList.contains(document.activeElement) && document.activeElement.dataset.metricsFor;
     sessionsList.textContent = "";
     if (!sessions.length) {
       const empty = document.createElement("div");
       empty.textContent = "no sessions in the last 30 minutes";
-      empty.style.cssText = "opacity:.5;font-size:11px";
+      empty.style.cssText = "color:var(--v2-text-text-faint);font-size:11px";
       sessionsList.appendChild(empty);
       return;
     }
     const here = sessionId();
     const tbl = document.createElement("table");
     sessionsList.classList.add('prism-sessions','prism-table-scroll');
-    tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:12px;user-select:text;-webkit-user-select:text;cursor:text";
+    tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:var(--font-size-small,13px);user-select:text;-webkit-user-select:text;cursor:text";
     const head = document.createElement("tr");
     head.className = 'prism-session-head';
     head.appendChild(th("Session", "left"));
@@ -919,6 +999,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       label.textContent = name.textContent;
       name.replaceChildren(label);
       if (s) {
+        // Deliberate raw <button> exception: ctx.ui.Button does not support
+        // 100%-width text-overflow ellipsis with an inline chevron disclosure.
         const toggle = document.createElement('button');
         toggle.className = 'prism-title-toggle'; toggle.type = 'button'; toggle.dataset.metricsFor = node.id;
         toggle.textContent = label.textContent;
@@ -1019,11 +1101,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       state.className = 'prism-session-state';
       if (running > 0) {
         state.textContent = `● ${running} running`;
-        state.style.color = "rgb(80,170,110)";
-        state.style.fontWeight = "650";
+        state.style.color = "var(--v2-state-fg-success)";
+        state.style.fontWeight = "var(--font-weight-bold,670)";
       } else {
         state.textContent = s ? `idle ${idleText(s.idleMs)}` : "–";
-        state.style.opacity = ".5";
+        state.style.color = "var(--v2-text-text-faint)";
       }
       state.style.fontVariantNumeric = "tabular-nums";
       const heldBy = s?.heldBy || (node.children.find(c=>c.usage?.heldBy===node.id) ? node.id : null);
@@ -1033,7 +1115,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       if (s?.next) flags.push('Next on this key');
       if (s?.wait) flags.push(waitLabels[s.wait.reason] || 'Waiting for capacity');
       if (s?.background) flags.push('Background');
-      if (flags.length) { state.textContent = (running ? `${running} running · ` : '') + flags.join(' · '); state.style.opacity = '1'; }
+      if (flags.length) {
+        state.textContent = (running ? `${running} running · ` : '') + flags.join(' · ');
+        if (!running) state.style.color = "var(--v2-text-text-base)";
+      }
       tr.appendChild(state);
       const forecast = td(s?.forecast ? fmt(s.forecast) : '–','right',{last});
       forecast.dataset.metric = 'Forecast';
@@ -1046,30 +1131,30 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       }
       const action = td('', 'left', { last });
       action.className = 'prism-session-action';
-      const button = document.createElement('button');
-      button.type = 'button'; button.className = 'prism-icon-action'; button.dataset.sessionControl = node.id;
       const actionLabel = !heldBy ? 'Pause session and subagents' : heldBy === node.id ? 'Resume session and subagents' : 'Resume parent session and subagents';
-      button.setAttribute('aria-label', actionLabel);
-      button.title = heldBy ? actionLabel : `${actionLabel} — resumes automatically within 60s`;
-      const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-      svg.setAttribute('viewBox','0 0 16 16'); svg.setAttribute('width','16'); svg.setAttribute('height','16'); svg.setAttribute('aria-hidden','true');
-      const path = document.createElementNS(svg.namespaceURI,'path');
-      path.setAttribute('fill','currentColor');
-      path.setAttribute('d', heldBy ? 'M5 3.3v9.4L12.4 8z' : 'M4 3h2.5v10H4zm5.5 0H12v10H9.5z');
-      svg.appendChild(path); button.appendChild(svg);
-      button.onclick = async () => {
-        button.disabled = true;
-        try { await control(heldBy ? 'resume' : 'pause', heldBy || node.id); controlNote.textContent = ''; await refresh(); }
-        catch { controlNote.textContent = 'Could not update scheduling. Try again.'; }
-        finally { button.disabled = false; }
-      };
-      action.appendChild(button); tr.appendChild(action);
+      const tooltipText = heldBy ? actionLabel : `${actionLabel} — resumes automatically within 60s`;
+      const [busy, setBusy] = createSignal(false);
+      const slot = iconAction(() => tooltipText, {
+        icon: heldBy ? (icons.play || "play") : (icons.pause || "pause"),
+        label: actionLabel,
+        variant: "ghost",
+        size: "small",
+        get disabled() { return busy(); },
+        onClick: async () => {
+          setBusy(true);
+          try { await control(heldBy ? 'resume' : 'pause', heldBy || node.id); controlNote.textContent = ''; await refresh(); }
+          catch { controlNote.textContent = 'Could not update scheduling. Try again.'; }
+          finally { setBusy(false); }
+        },
+      });
+      slot.dataset.sessionControl = node.id;
+      action.appendChild(slot); tr.appendChild(action);
 
     }
     roots.forEach((node, i) => appendSession(node, tbl, i === roots.length - 1));
     sessionsList.appendChild(tbl);
     if (focusedGroup) sessionsList.querySelector(`summary[data-agent-group="${CSS.escape(focusedGroup)}"]`)?.focus({ preventScroll: true });
-    if (focusedAction) sessionsList.querySelector(`button[data-session-control="${CSS.escape(focusedAction)}"]`)?.focus({preventScroll:true});
+    if (focusedAction) (sessionsList.querySelector(`[data-session-control="${CSS.escape(focusedAction)}"] button`) || sessionsList.querySelector(`button[data-session-control="${CSS.escape(focusedAction)}"]`))?.focus({preventScroll:true});
     if (focusedTitle) sessionsList.querySelector(`button[data-metrics-for="${CSS.escape(focusedTitle)}"]`)?.focus({preventScroll:true});
   }
 
@@ -1107,7 +1192,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   const pingNote = document.createElement("span");
   pingNote.textContent = '"state your model and say pong"';
-  pingNote.style.cssText = "opacity:.5;font-size:11px";
+  pingNote.style.cssText = "color:var(--v2-text-text-faint);font-size:11px";
   pingRow.appendChild(pingNote);
   pingBox.appendChild(pingRow);
 
@@ -1162,7 +1247,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     setCopyState(false);
     const waiting = document.createElement("div");
     waiting.textContent = "asking every model…";
-    waiting.style.cssText = "opacity:.6";
+    waiting.style.cssText = "color:var(--v2-text-text-muted)";
     pingOut.appendChild(waiting);
     try {
       const j = await panel.ping(currentGwId() ? { gateway: currentGwId() } : {});
@@ -1171,11 +1256,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       if (!results.length) {
         const none = document.createElement("div");
         none.textContent = "no models answered";
-        none.style.cssText = "opacity:.6";
+        none.style.cssText = "color:var(--v2-text-text-muted)";
         pingOut.appendChild(none);
       } else {
         const tbl = document.createElement("table");
-        tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:12px;user-select:text;-webkit-user-select:text;cursor:text";
+        tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:var(--font-size-small,13px);user-select:text;-webkit-user-select:text;cursor:text";
         const head = document.createElement("tr");
         head.appendChild(th("Model", "left"));
         head.appendChild(th("Status", "left"));
@@ -1188,7 +1273,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           tr.appendChild(td(displayModel(p.model), "left", { last, title: p.model, model: true }));
           const status = p.ok ? "ok" : p.skipped ? "skipped" : "failed";
           const st = td(status, "left", { last, muted: !p.ok, strong: p.ok });
-          if (!p.ok) st.style.color = "rgb(190,110,90)";
+          if (!p.ok) st.style.color = "var(--v2-state-fg-danger)";
           tr.appendChild(st);
           const reply = td(p.ok ? (p.text || "") : (p.error || ""), "left", {
             last, muted: !p.ok,
@@ -1213,7 +1298,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       setCopyState(false);
       const err = document.createElement("div");
       err.textContent = "ping failed: " + ((e && e.message) || "unreachable");
-      err.style.cssText = "opacity:.6";
+      err.style.cssText = "color:var(--v2-text-text-muted)";
       pingOut.appendChild(err);
     } finally {
       setPingBusy(false);
@@ -1233,10 +1318,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const keyBox = document.createElement("div");
   keyBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
 
+  // Deliberate raw <button> exception: ctx.ui has no disclosure-header button;
+  // it uses ui.Icon for the chevron and native hover/weight tokens.
   const keyHead = document.createElement("button");
   // Collapsed by default: keys are masked, but there is no reason to keep them on
   // screen. Click the heading to open.
-  const [keysOpen, setKeysOpen] = createSignal(false);
+  const [keysOpen, setKeysOpenSignal] = createSignal(activeView().keysOpen);
+  const setKeysOpen = (v) => { activeView().keysOpen = v; setKeysOpenSignal(v); };
   keyHead.type = "button";
   keyHead.className = "prism-key-heading";
   insert(keyHead, createComponent(ui.Icon, { get name() { return keysOpen() ? "chevron-down" : "chevron-right"; }, size: "small" }));
@@ -1249,11 +1337,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   keyBox.appendChild(keyBody);
 
   const keyList = document.createElement("div");
-  keyList.style.cssText = "display:flex;flex-direction:column;gap:3px";
+  keyList.style.cssText = "display:flex;flex-direction:column;gap:4px";
   keyBody.appendChild(keyList);
 
   const keyNote = document.createElement("div");
-  keyNote.style.cssText = "opacity:.5;font-size:11px";
+  keyNote.style.cssText = "color:var(--v2-text-text-faint);font-size:11px";
   keyNote.textContent = "saved to keys.json - each session sticks to one key";
   keyBody.appendChild(keyNote);
   root.appendChild(keyBox);
@@ -1266,34 +1354,15 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   keyHead.onclick = () => { setKeysOpen(!keysOpen()); paintKeysOpen(); };
   paintKeysOpen();
 
-  // Rows exist only for keys that are configured. Each row is one masked field
-  // and four actions: Show reveals the value, Edit makes the field editable
-  // (Save applies it), Pin glues the routed session to that key, × removes it.
-  const keyCss = {
-    field: [
-      "width:100%", "box-sizing:border-box", "height:26px", "padding:0 8px", "border-radius:7px",
-      "border:1px solid rgba(127,127,127,.35)", "background:transparent", "color:inherit",
-      "font:inherit", "font-variant-numeric:tabular-nums",
-    ].join(";"),
-    button: [
-      "height:26px", "padding:0 8px", "border-radius:7px", "border:1px solid rgba(127,127,127,.35)",
-      "background:rgba(127,127,127,.08)", "color:inherit", "cursor:pointer", "font:inherit",
-      "font-weight:600", "white-space:nowrap",
-    ].join(";"),
-  };
-  const keyButton = (text, title, extra) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = text;
-    b.title = title || "";
-    b.style.cssText = keyCss.button + ";" + (extra || "");
-    return b;
-  };
-  const keyPlaceholder = () => {
-    const s = document.createElement("span");
-    s.style.visibility = "hidden";
-    return s;
-  };
+  function keyActionCell(title, props, extraClass = "") {
+    const cell = document.createElement("div");
+    cell.className = "prism-key-cell" + (extraClass ? " " + extraClass : "");
+    if (title) cell.title = title;
+    // Preserve property descriptors (getters) so Solid reactive props stay live.
+    const merged = Object.defineProperties({ size: "small", type: "button" }, Object.getOwnPropertyDescriptors(props));
+    insert(cell, createComponent(ui.Button, merged));
+    return cell;
+  }
   let keySig = "";
 
   function renderKeys() {
@@ -1302,103 +1371,134 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (keys.length === 0) {
       const empty = document.createElement("div");
       empty.textContent = "no keys yet — OpenCode's own credential is used until you add one";
-      empty.style.cssText = "opacity:.5;font-size:11px";
+      empty.style.cssText = "color:var(--v2-text-text-faint);font-size:11px";
       keyList.appendChild(empty);
       return;
     }
-    const rowStyle = "display:grid;grid-template-columns:minmax(0,1fr) 58px 58px 62px 26px;gap:6px;align-items:center";
+    const rowStyle = "display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;gap:6px;align-items:center";
 
     keys.forEach((current, idx) => {
       const i = idx + 1;
       const row = document.createElement("div");
       row.style.cssText = rowStyle;
 
-      const input = document.createElement("input");
-      input.type = "password";
-      input.readOnly = true;
-      input.autocomplete = "off";
-      input.spellcheck = false;
-      input.value = KEY_MASK;
-      input.title = current.hint;
-      input.style.cssText = keyCss.field;
-
-      let editing = false;
-      const reveal = keyButton("Show", `Show key ${i}`);
-      reveal.onclick = async () => {
-        if (editing) return;
-        if (input.type === "text") {
-          input.type = "password";
-          input.value = KEY_MASK;
-          reveal.textContent = "Show";
-          return;
-        }
-        try {
-          const r = await fetch(`${keysUrlForActive()}/reveal?slot=${i}`, { cache: "no-store" });
-          const j = await r.json();
-          if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
-          input.type = "text";
-          input.value = j.key;
-          reveal.textContent = "Hide";
-        } catch (e) {
-          keyNote.textContent = "reveal failed: " + ((e && e.message) || "unreachable");
-        }
-      };
+      const [editing, setEditing] = createSignal(false);
+      const [revealed, setRevealed] = createSignal(false);
+      const [fieldVal, setFieldVal] = createSignal(KEY_MASK);
 
       const finishEdit = () => {
-        editing = false;
-        input.readOnly = true;
-        input.type = "password";
-        input.value = KEY_MASK;
-        input.placeholder = "";
-        edit.textContent = "Edit";
-        reveal.style.opacity = "1";
-        reveal.disabled = false;
+        setEditing(false);
+        setRevealed(false);
+        setFieldVal(KEY_MASK);
       };
-      const edit = keyButton("Edit", `Edit key ${i}`);
-      edit.onclick = () => {
-        if (!editing) {
-          editing = true;
-          input.readOnly = false;
-          input.type = "password";
-          input.value = "";
-          input.placeholder = "new key";
-          edit.textContent = "Save";
-          reveal.style.opacity = ".45";
-          reveal.disabled = true;
-          input.focus();
-          return;
-        }
-        const v = input.value.trim();
+      const commitEdit = () => {
+        const v = fieldVal().trim();
         if (!v) { finishEdit(); return; }
         saveKeys({ set: i, key: v });
       };
-      input.onkeydown = (e) => {
-        if (!editing) return;
-        if (e.key === "Enter") { e.preventDefault(); edit.onclick(); }
-        if (e.key === "Escape") { e.preventDefault(); finishEdit(); }
-      };
+
+      const fieldWrap = document.createElement("div");
+      fieldWrap.style.minWidth = "0";
+      fieldWrap.title = current.hint;
+      if (typeof ui.TextInput === "function") {
+        insert(fieldWrap, createComponent(ui.TextInput, {
+          label: `Key ${i}`,
+          get type() { return revealed() && !editing() ? "text" : "password"; },
+          get value() { return fieldVal(); },
+          get placeholder() { return editing() ? "new key" : ""; },
+          get disabled() { return !editing(); },
+          onInput: (v) => { if (editing()) setFieldVal(v); },
+          onSubmit: () => { if (editing()) commitEdit(); },
+        }));
+        fieldWrap.addEventListener("keydown", (e) => {
+          if (editing() && e.key === "Escape") { e.preventDefault(); finishEdit(); }
+        });
+      } else {
+        const input = document.createElement("input");
+        input.autocomplete = "off";
+        input.spellcheck = false;
+        input.className = "prism-key-field";
+        createEffect(() => {
+          input.type = revealed() && !editing() ? "text" : "password";
+          input.disabled = !editing();
+          input.placeholder = editing() ? "new key" : "";
+          if (input.value !== fieldVal()) input.value = fieldVal();
+        });
+        input.oninput = () => { if (editing()) setFieldVal(input.value); };
+        input.onkeydown = (e) => {
+          if (!editing()) return;
+          if (e.key === "Enter") { e.preventDefault(); commitEdit(); }
+          if (e.key === "Escape") { e.preventDefault(); finishEdit(); }
+        };
+        fieldWrap.appendChild(input);
+      }
+
+      const revealCell = keyActionCell(`Show key ${i}`, {
+        variant: "ghost",
+        get disabled() { return editing(); },
+        get children() { return revealed() ? "Hide" : "Show"; },
+        onClick: async () => {
+          if (editing()) return;
+          if (revealed()) {
+            setRevealed(false);
+            setFieldVal(KEY_MASK);
+            return;
+          }
+          try {
+            const r = await fetch(`${keysUrlForActive()}/reveal?slot=${i}`, { cache: "no-store" });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+            setFieldVal(j.key);
+            setRevealed(true);
+          } catch (e) {
+            keyNote.textContent = "reveal failed: " + ((e && e.message) || "unreachable");
+          }
+        },
+      });
+
+      const editCell = keyActionCell(`Edit key ${i}`, {
+        variant: "neutral",
+        get children() { return editing() ? "Save" : "Edit"; },
+        onClick: () => {
+          if (!editing()) {
+            setEditing(true);
+            setRevealed(false);
+            setFieldVal("");
+            queueMicrotask(() => fieldWrap.querySelector("input")?.focus());
+            return;
+          }
+          commitEdit();
+        },
+      });
 
       // Pin the routed session to this key: its requests then follow this key's
       // windows, which is how two sessions double the available capacity.
       const sid = sessionId();
       const isPinned = !!sid && Number(pins[sid]) === i;
-      const pinCell = keyButton(isPinned ? "Pinned" : "Pin",
+      const pinCell = keyActionCell(
         sid ? `Use key ${i} for this session` : "Open a session first",
-        isPinned ? "border:1px solid rgba(120,200,140,.65);background:rgba(120,200,140,.16)" : "");
-      pinCell.disabled = !sid;
-      pinCell.style.opacity = sid ? "1" : ".45";
-      pinCell.style.cursor = sid ? "pointer" : "default";
-      pinCell.onclick = () => {
-        const id = sessionId();
-        if (id) saveKeys({ pin: { session: id, key: i } });
-      };
+        {
+          variant: "neutral",
+          disabled: !sid,
+          children: isPinned ? "Pinned" : "Pin",
+          onClick: () => {
+            const id = sessionId();
+            if (id) saveKeys({ pin: { session: id, key: i } });
+          },
+        },
+        "prism-key-pin",
+      );
+      if (isPinned) pinCell.setAttribute("data-pinned", "true");
 
-      const delCell = keyButton("×", `Remove key ${i}`, "padding:0");
-      delCell.onclick = () => saveKeys({ remove: i });
+      const delCell = keyActionCell(`Remove key ${i}`, {
+        variant: "danger",
+        children: "×",
+        onClick: () => saveKeys({ remove: i }),
+      });
 
-      row.appendChild(input);
-      row.appendChild(reveal);
-      row.appendChild(edit);
+      row.appendChild(fieldWrap);
+      row.appendChild(revealCell);
+      row.appendChild(editCell);
       row.appendChild(pinCell);
       row.appendChild(delCell);
       keyList.appendChild(row);
@@ -1407,26 +1507,45 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   // Add row at the bottom: one field, one button.
   const addRow = document.createElement("div");
-  addRow.style.cssText = "display:grid;grid-template-columns:minmax(0,1fr) 58px;gap:6px;align-items:center;margin-top:4px";
-  const addInput = document.createElement("input");
-  addInput.type = "password";
-  addInput.autocomplete = "off";
-  addInput.spellcheck = false;
-  addInput.placeholder = "paste a key to add…";
-  addInput.style.cssText = keyCss.field;
-  const addBtn = keyButton("Add", "Add a key");
+  addRow.style.cssText = "display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center;margin-top:4px";
+  const [addValue, setAddValue] = createSignal("");
   const doAdd = () => {
-    const v = addInput.value.trim();
+    const v = addValue().trim();
     if (!v) return;
-    addInput.value = "";
+    setAddValue("");
     saveKeys({ add: v });
   };
-  addBtn.onclick = doAdd;
-  addInput.onkeydown = (e) => {
-    if (e.key === "Enter") { e.preventDefault(); doAdd(); }
-  };
-  addRow.appendChild(addInput);
-  addRow.appendChild(addBtn);
+  const addWrap = document.createElement("div");
+  addWrap.style.minWidth = "0";
+  if (typeof ui.TextInput === "function") {
+    insert(addWrap, createComponent(ui.TextInput, {
+      type: "password",
+      label: "Add API key",
+      placeholder: "paste a key to add…",
+      get value() { return addValue(); },
+      onInput: setAddValue,
+      onSubmit: doAdd,
+    }));
+  } else {
+    const addInput = document.createElement("input");
+    addInput.type = "password";
+    addInput.autocomplete = "off";
+    addInput.spellcheck = false;
+    addInput.placeholder = "paste a key to add…";
+    addInput.setAttribute("aria-label", "Add API key");
+    addInput.className = "prism-key-field";
+    createEffect(() => { if (addInput.value !== addValue()) addInput.value = addValue(); });
+    addInput.oninput = () => setAddValue(addInput.value);
+    addInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doAdd(); } };
+    addWrap.appendChild(addInput);
+  }
+  const addBtnCell = keyActionCell("Add a key", {
+    variant: "neutral",
+    children: "Add",
+    onClick: doAdd,
+  });
+  addRow.appendChild(addWrap);
+  addRow.appendChild(addBtnCell);
   keyBody.appendChild(addRow);
 
   // Saves never touch the add field or the rows' edit state: they only update the
@@ -1468,8 +1587,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const tag = document.createElement("span");
     tag.textContent = `[${pad(used)}/${pad(s.max)}] `;
     tag.style.cssText = used >= s.max
-      ? "opacity:.95;font-weight:650;font-variant-numeric:tabular-nums"
-      : "opacity:.5;font-variant-numeric:tabular-nums";
+      ? "color:var(--v2-text-text-base);font-weight:var(--font-weight-bold,670);font-variant-numeric:tabular-nums"
+      : "color:var(--v2-text-text-faint);font-variant-numeric:tabular-nums";
     tag.title = `${used} of ${s.max} requests in the window` +
       (s.tokenMax ? ` · ${fmt(s.tokensUsed || 0)} of ${fmt(s.tokenMax)} tokens (${(((s.tokensUsed || 0) / s.tokenMax) * 100).toFixed(1)}%)` : "");
 
@@ -1495,10 +1614,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     el.style.cssText = [
       "text-align:" + align,
       "padding:6px 8px",
-      "border-bottom:1px solid rgba(127,127,127,.28)",
-      "font-weight:600",
+      "border-bottom:" + BORDER,
+      "font-weight:var(--font-weight-medium,530)",
       "font-size:11px",
-      "opacity:.6",
+      "color:var(--v2-text-text-muted)",
       "white-space:nowrap",
       title ? "cursor:help" : "",
     ].join(";");
@@ -1514,8 +1633,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       "padding:6px 8px",
       "border-bottom:" + (opts.last ? "none" : BORDER),
       "white-space:nowrap",
-      opts.strong ? "font-weight:650" : "",
-      opts.muted ? "opacity:.6" : "",
+      opts.strong ? "font-weight:var(--font-weight-bold,670)" : "",
+      opts.muted ? "color:var(--v2-text-text-muted)" : "",
       opts.model ? "max-width:190px;overflow:hidden;text-overflow:ellipsis" : "",
     ].join(";");
     if (opts.model) el.title = text;
@@ -1535,7 +1654,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       footer.textContent = "";
       const row = document.createElement("div");
       row.textContent = "proxy offline: " + error;
-      row.style.cssText = "opacity:.7;padding:8px 0";
+      row.style.cssText = "color:var(--v2-text-text-muted);padding:8px 0";
       table.appendChild(row);
       return;
     }
@@ -1599,7 +1718,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     // totals
     const tfoot = document.createElement("tfoot");
     const tr = document.createElement("tr");
-    tr.style.background = "rgba(127,127,127,.06)";
+    tr.style.background = "var(--v2-background-bg-layer-01)";
     const sumReq = rows.reduce((n, [, m]) => n + (m.requests || 0), 0);
     tr.appendChild(td("Total", "left", { strong: true, last: true }));
     tr.appendChild(td(String(sumReq), "right", { strong: true, last: true }));
@@ -1723,6 +1842,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 module.exports = {
   default: Plugin.define({
     i18n: { en: { title: "Prism usage", heading: "Usage" } },
+    icons: { pause: PAUSE_ICON_SVG, play: PLAY_ICON_SVG },
     setup(ctx) {
       // Only used now to build the key-reveal URL: that one route deliberately
       // stays raw HTTP, loopback-restricted, and off the RPC surface, so it only
@@ -1916,7 +2036,7 @@ module.exports = {
             const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
             const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
             return info;
-          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary });
+          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary, icons: ctx.icons });
         },
       });
 
