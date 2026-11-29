@@ -219,6 +219,47 @@ function slugifyProviderId(text) {
   return s.slice(0, 48);
 }
 
+// Formats positive integers with a space every 3 digits (e.g. 10000000 -> "10 000 000").
+function formatSpacedInt(n) {
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+// Parses limit inputs accepting plain numbers, space/comma/underscore grouping
+// ("10 000 000"), and k/m/b shorthand ("500k", "10m", "1.5m", "1b").
+function parseLimitNumber(raw, label) {
+  const t = String(raw || "").trim();
+  if (!t) return null;
+  const compact = t.replace(/[\s,_]+/g, "");
+  const m = /^(\d+(?:\.\d+)?)([kmb])?$/i.exec(compact);
+  if (!m) throw new Error(`${label} must be a number (e.g. 30, 500k, 10m, 10 000 000)`);
+  const base = Number(m[1]);
+  const mult = m[2] ? ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 1;
+  const val = Math.round(base * mult);
+  if (!Number.isFinite(val) || val < 0) throw new Error(`${label} must be a non-negative number`);
+  return val;
+}
+
+// Formats limit text live as the user types: expands k/m/b shorthand right away
+// ("10m" -> "10 000 000") and groups pure integers every 3 digits, while leaving
+// in-progress decimals like "1.5" untouched until the suffix or blur arrives.
+function formatLimitInputLive(raw) {
+  const s = String(raw || "");
+  if (!s.trim()) return "";
+  const compact = s.replace(/[\s,_]+/g, "");
+  const suffixMatch = /^(\d+(?:\.\d+)?)([kmb])$/i.exec(compact);
+  if (suffixMatch) {
+    const mult = { k: 1e3, m: 1e6, b: 1e9 }[suffixMatch[2].toLowerCase()] || 1;
+    const val = Math.round(Number(suffixMatch[1]) * mult);
+    return val > 0 ? formatSpacedInt(val) : "0";
+  }
+  if (/^\d+$/.test(compact)) {
+    const val = Number(compact);
+    return val > 0 ? formatSpacedInt(val) : compact;
+  }
+  return s;
+}
+
 // Per-gateway UI state so switching between provider tabs preserves each
 // provider's selected time range, key filter, disclosure state, and expansions.
 const gatewayViewState = new Map();
@@ -360,24 +401,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-key-field:disabled { color:var(--v2-text-text-muted); }
     .prism-usage-panel .prism-key-cell { display:flex; min-width:0; }
     .prism-usage-panel .prism-key-cell > * { width:100%; justify-content:center; }
-    .prism-dlg-form { display:flex; flex-direction:column; gap:12px; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
-    .prism-dlg-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-    .prism-dlg-grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
-    .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
-    .prism-dlg-label { font-size:11px; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); }
-    .prism-dlg-hint { font-size:11px; color:var(--v2-text-text-faint); line-height:1.4; }
-    .prism-dlg-section { border-top:1px solid var(--v2-border-border-muted); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
-    .prism-dlg-textarea { width:100%; box-sizing:border-box; min-height:64px; padding:6px 8px; border-radius:var(--radius-md,6px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); font-family:var(--v2-font-family-code,monospace); font-size:12px; resize:vertical; }
-    .prism-dlg-chips { display:flex; flex-wrap:wrap; gap:4px; max-height:110px; overflow:auto; padding:4px 0; }
-    .prism-dlg-chip { font:inherit; font-size:11px; padding:2px 7px; border-radius:var(--radius-sm,4px); border:1px solid var(--v2-border-border-muted); background:var(--v2-background-bg-layer-01); color:var(--v2-text-text-base); cursor:pointer; }
-    .prism-dlg-chip:hover { background:var(--v2-overlay-simple-overlay-hover); }
-    .prism-dlg-chip[data-selected="true"] { background:var(--v2-state-bg-success); border-color:var(--v2-state-border-success); color:var(--v2-state-fg-success); }
-    .prism-dlg-cand { display:grid; grid-template-columns:minmax(0,1fr) 74px auto; gap:6px; align-items:center; }
-    .prism-dlg-error { font-size:12px; color:var(--v2-state-fg-danger); }
-    .prism-dlg-footer { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
-    .prism-dlg-footer-right { display:flex; align-items:center; gap:6px; margin-left:auto; }
-    .prism-dlg-backdrop { position:fixed; inset:0; background:var(--v2-overlay-simple-overlay-scrim,rgba(0,0,0,.45)); display:grid; place-items:center; z-index:9999; padding:16px; }
-    .prism-dlg-card { width:min(540px,100%); max-height:90vh; overflow:auto; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
+    .prism-usage-panel [data-component=text-input-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
+    .prism-usage-panel [data-component=select-v2] { width:auto !important; min-width:92px; max-width:160px; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -391,14 +416,22 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   function ensureDialogStyles() {
-    if (document.getElementById("prism-dialog-styles")) return;
-    const s = document.createElement("style");
-    s.id = "prism-dialog-styles";
+    let s = document.getElementById("prism-dialog-styles");
+    if (!s) {
+      s = document.createElement("style");
+      s.id = "prism-dialog-styles";
+      document.head.appendChild(s);
+    }
     s.textContent = `
-      .prism-dlg-form { display:flex; flex-direction:column; gap:12px; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
-      .prism-dlg-grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
-      .prism-dlg-grid3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; }
-      .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+      .prism-dlg-form { display:flex; flex-direction:column; gap:12px; width:100%; max-width:100%; min-width:0; box-sizing:border-box; font-size:var(--font-size-small,13px); color:var(--v2-text-text-base); }
+      .prism-dlg-form > * { min-width:0; }
+      .prism-dlg-grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; width:100%; }
+      .prism-dlg-grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; width:100%; }
+      .prism-dlg-field { display:flex; flex-direction:column; gap:4px; min-width:0; max-width:100%; }
+      .prism-dlg-form [data-component=text-input-v2],
+      .prism-dlg-form [data-component=select-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
+      .prism-dlg-form .prism-dlg-numeric [data-slot=text-input-v2-input],
+      .prism-dlg-form .prism-dlg-numeric input { font-variant-numeric:tabular-nums; }
       .prism-dlg-label { font-size:11px; font-weight:var(--font-weight-medium,530); color:var(--v2-text-text-muted); }
       .prism-dlg-hint { font-size:11px; color:var(--v2-text-text-faint); line-height:1.4; }
       .prism-dlg-section { border-top:1px solid var(--v2-border-border-muted); padding-top:10px; display:flex; flex-direction:column; gap:8px; }
@@ -414,7 +447,6 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       .prism-dlg-backdrop { position:fixed; inset:0; background:var(--v2-overlay-simple-overlay-scrim,rgba(0,0,0,.45)); display:grid; place-items:center; z-index:9999; padding:16px; }
       .prism-dlg-card { width:min(540px,100%); max-height:90vh; overflow:auto; background:var(--v2-background-bg-base); border:1px solid var(--v2-border-border-muted); border-radius:var(--radius-md,6px); padding:16px; display:flex; flex-direction:column; gap:12px; box-shadow:var(--v2-elevation-floating); }
     `;
-    document.head.appendChild(s);
   }
 
   function switchGateway(nextId) {
@@ -440,9 +472,18 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     void refresh(true);
   }
 
-  function makeDialogInput({ label, value, setValue, type = "text", placeholder = "", disabled = false }) {
+  function makeDialogInput({ label, value, setValue, type = "text", placeholder = "", disabled = false, numeric = false }) {
     const wrap = document.createElement("div");
-    wrap.style.minWidth = "0";
+    wrap.style.cssText = "width:100%;min-width:0;max-width:100%";
+    if (numeric) wrap.className = "prism-dlg-numeric";
+    const handleInput = (v) => setValue(numeric ? formatLimitInputLive(v) : v);
+    const normalizeOnBlur = () => {
+      if (!numeric) return;
+      try {
+        const parsed = parseLimitNumber(value(), label);
+        setValue(parsed != null && parsed > 0 ? formatSpacedInt(parsed) : (parsed === 0 ? "0" : ""));
+      } catch {}
+    };
     if (typeof ui.TextInput === "function") {
       insert(wrap, createComponent(ui.TextInput, {
         label,
@@ -450,8 +491,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         placeholder,
         get value() { return value(); },
         get disabled() { return typeof disabled === "function" ? disabled() : disabled; },
-        onInput: (v) => setValue(v),
+        onInput: handleInput,
       }));
+      if (numeric) wrap.addEventListener("focusout", normalizeOnBlur);
     } else {
       const inp = document.createElement("input");
       inp.type = type;
@@ -462,7 +504,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         inp.disabled = Boolean(typeof disabled === "function" ? disabled() : disabled);
         if (inp.value !== value()) inp.value = value();
       });
-      inp.oninput = () => setValue(inp.value);
+      inp.oninput = () => handleInput(inp.value);
+      if (numeric) inp.onblur = normalizeOnBlur;
       wrap.appendChild(inp);
     }
     return wrap;
@@ -495,9 +538,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const [upstreamVal, setUpstreamVal] = createSignal(isEdit ? (existing.upstream || "") : "");
     const [protocolVal, setProtocolVal] = createSignal(isEdit ? (existing.protocol || "openai-compatible") : "openai-compatible");
     const [apiKeyVal, setApiKeyVal] = createSignal("");
-    const [rpmVal, setRpmVal] = createSignal(isEdit && existing.limits?.rpm ? String(existing.limits.rpm) : "");
-    const [tpmVal, setTpmVal] = createSignal(isEdit && existing.limits?.tpm ? String(existing.limits.tpm) : "");
-    const [tpdVal, setTpdVal] = createSignal(isEdit && existing.limits?.tokensPerDay ? String(existing.limits.tokensPerDay) : "");
+    const [rpmVal, setRpmVal] = createSignal(isEdit && existing.limits?.rpm ? formatSpacedInt(existing.limits.rpm) : "");
+    const [tpmVal, setTpmVal] = createSignal(isEdit && existing.limits?.tpm ? formatSpacedInt(existing.limits.tpm) : "");
+    const [tpdVal, setTpdVal] = createSignal(isEdit && existing.limits?.tokensPerDay ? formatSpacedInt(existing.limits.tokensPerDay) : "");
     const [modelsText, setModelsText] = createSignal(isEdit && Array.isArray(existing.modelList) ? existing.modelList.join("\n") : "");
     const [discovered, setDiscovered] = createSignal([]);
     const [fetchingModels, setFetchingModels] = createSignal(false);
@@ -602,15 +645,18 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       const limGrid = document.createElement("div");
       limGrid.className = "prism-dlg-grid3";
       limGrid.appendChild(makeFieldBlock("RPM limit", makeDialogInput({
-        label: "RPM limit", placeholder: "e.g. 30 (blank = off)", value: rpmVal, setValue: setRpmVal,
+        label: "RPM limit", placeholder: "e.g. 30", value: rpmVal, setValue: setRpmVal, numeric: true,
       })));
       limGrid.appendChild(makeFieldBlock("TPM limit", makeDialogInput({
-        label: "TPM limit", placeholder: "e.g. 2000000", value: tpmVal, setValue: setTpmVal,
+        label: "TPM limit", placeholder: "e.g. 10m", value: tpmVal, setValue: setTpmVal, numeric: true,
       })));
       limGrid.appendChild(makeFieldBlock("Tokens / day", makeDialogInput({
-        label: "Tokens per day", placeholder: "rolling 24h cap", value: tpdVal, setValue: setTpdVal,
+        label: "Tokens per day", placeholder: "e.g. 50m", value: tpdVal, setValue: setTpdVal, numeric: true,
       })));
-      limSection.appendChild(limGrid);
+      const limHint = document.createElement("div");
+      limHint.className = "prism-dlg-hint";
+      limHint.textContent = "Supports shorthand (500k, 10m, 1b) and spaces · leave blank to disable.";
+      limSection.append(limGrid, limHint);
       form.appendChild(limSection);
 
       // Models + live discovery
@@ -857,20 +903,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           const upstream = upstreamVal().trim();
           if (!id) { setErrorMsg("Provider ID is required."); return; }
           if (!upstream) { setErrorMsg("Upstream Base URL is required."); return; }
-          const parseOptNum = (s, label) => {
-            const t = String(s || "").trim();
-            if (!t) return null;
-            const n = Number(t);
-            if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be a non-negative number`);
-            return n;
-          };
           let limits;
           let models = null;
           try {
             limits = {
-              rpm: parseOptNum(rpmVal(), "RPM"),
-              tpm: parseOptNum(tpmVal(), "TPM"),
-              tokensPerDay: parseOptNum(tpdVal(), "Tokens / day"),
+              rpm: parseLimitNumber(rpmVal(), "RPM"),
+              tpm: parseLimitNumber(tpmVal(), "TPM"),
+              tokensPerDay: parseLimitNumber(tpdVal(), "Tokens / day"),
             };
             if (autoEnabled()) {
               const cands = candidates()
@@ -1141,7 +1180,27 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     onClick: () => {
       const list = knownGateways();
       const curId = currentGwId() || list[0]?.id || "prism";
-      const found = list.find((g) => g.id === curId) || list[0] || { id: curId, label: headingText || "Prism usage", primary: true };
+      let found = list.find((g) => g.id === curId) || list[0];
+      if (!found) {
+        const st = activeStatus();
+        const keyCount = Math.max(1, st?.keys || 1);
+        const capFrom = (spec) => {
+          const m = /^(\d+)\//.exec(String(spec || ""));
+          return m ? Math.round(Number(m[1]) / keyCount) : 0;
+        };
+        found = {
+          id: curId,
+          label: curId === "prism" ? "Prism" : (headingText || curId),
+          primary: true,
+          upstream: st?.upstream || "",
+          protocol: "openai-responses",
+          limits: {
+            rpm: capFrom(st?.globalLimits?.requests),
+            tpm: capFrom(st?.globalLimits?.tokens),
+            tokensPerDay: capFrom(st?.globalLimits?.tokensPerDay),
+          },
+        };
+      }
       openProviderDialog(found);
     },
   });
