@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import plugin from "../desktop-usage-panel/index.js";
 
 test("Existing bare-major Claude models are repaired to adaptive thinking with xhigh", async t => {
-  const catalog = ["claude-sonnet-5"];
+  const catalog = ["claude-sonnet-5", "prism/auto"];
   t.mock.method(globalThis, "fetch", async () => Response.json({
-    data: catalog.map(id => ({ id, capabilities: { chat_completion: true } })),
+    data: [{ id: "claude-sonnet-5", capabilities: { chat_completion: true } }, { id: "prism/auto" }],
   }));
   const storage = new Map([["chat-catalog-v1:http://127.0.0.1:17334/v1/models", catalog]]);
   const models = {
@@ -50,6 +50,10 @@ test("Existing bare-major Claude models are repaired to adaptive thinking with x
     "a catalog model that disappeared must be removed");
   assert.deepEqual(models["legacy-configured"], { id: "legacy-configured", name: "Legacy" },
     "a model configured by the user must stay");
+
+  const auto = models["prism/auto"];
+  assert.ok(auto, "a catalog id that contains a slash must be accepted");
+  assert.equal(auto.package, "@opencode/ai/providers/openai-compatible");
 
   const sonnet = models["claude-sonnet-5"];
   assert.equal(sonnet.settings.custom, true, "existing settings must be preserved");

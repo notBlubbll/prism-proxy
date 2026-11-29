@@ -74,6 +74,10 @@ const ROOT_MODELS = new Map([
   ["deepseek-v4-flash", "/chat/completions"], ["deepseek-v4-pro", "/chat/completions"],
   ["Kimi-K2.6", "/chat/completions"], ["Kimi-K2.7-Code", "/chat/completions"],
   ["grok-4.7", "/chat/completions"], ["gpt-image-2", "/images/generations"],
+  ["fas/deepseek-v4.1-flash-1017", "/chat/completions"], ["fas/glm-5.2", "/chat/completions"],
+  ["fas/glm-5.3-flash", "/chat/completions"], ["fas/qwen-3.8-27b-uncensored", "/chat/completions"],
+  ["prism/auto", "/chat/completions"], ["prism/auto-human", "/chat/completions"],
+  ["prism/caveman", "/chat/completions"],
 ]);
 // Models the panel's "Ping models" button checks when the request names none.
 // Root chat models are the ones the gateway still lists; a Doway model can be

@@ -566,3 +566,26 @@ test("A text request that omits stream is forwarded with streaming enabled", { t
   await (await post({ model: "claude-sonnet-5", max_tokens: 16, stream: false, messages: [{ role: "user", content: "hi" }] })).arrayBuffer();
   assert.equal(seen[1].stream, false, "an explicit false is kept");
 });
+
+test("New root aliases route to root chat completions, not Doway", { timeout: 15000 }, async (t) => {
+  const seen = [];
+  const base = await startProxy(t, async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    seen.push({ url: req.url, model: JSON.parse(Buffer.concat(bytes)).model });
+    res.writeHead(200, { "content-type": "application/json" }).end('{"choices":[{"message":{"content":"ok"}}]}');
+  });
+  for (const model of ["prism/auto", "fas/glm-5.2"]) {
+    const response = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(response.status, 200);
+    await response.json();
+  }
+  assert.deepEqual(seen, [
+    { url: "/v1/chat/completions", model: "prism/auto" },
+    { url: "/v1/chat/completions", model: "fas/glm-5.2" },
+  ]);
+});

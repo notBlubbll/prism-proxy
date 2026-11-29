@@ -5,6 +5,8 @@ const MESSAGES = "@opencode/ai/providers/anthropic-compatible";
 const rootChat = new Map([
   ...["claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-5"].map(id => [id, MESSAGES]),
   ...["deepseek-v4-flash", "deepseek-v4-pro", "Kimi-K2.6", "Kimi-K2.7-Code", "grok-4.7"].map(id => [id, CHAT]),
+  ...["fas/deepseek-v4.1-flash-1017", "fas/glm-5.2", "fas/glm-5.3-flash", "fas/qwen-3.8-27b-uncensored",
+    "prism/auto", "prism/auto-human", "prism/caveman"].map(id => [id, CHAT]),
 ]);
 
 function chatCatalog(entries) {
@@ -12,7 +14,7 @@ function chatCatalog(entries) {
   const ids = new Set();
   for (const entry of entries) {
     const id = entry?.id;
-    if (typeof id !== "string" || !/^[\w][\w.-]*$/.test(id) || entry.lifecycle_status === "deprecated") continue;
+    if (typeof id !== "string" || !/^[\w][\w./-]*$/.test(id) || entry.lifecycle_status === "deprecated") continue;
     if (entry.status && entry.status !== "succeeded") continue;
     if (entry.deprecation?.inference && entry.deprecation.inference <= Date.now() / 1000) continue;
     const chat = entry.capabilities?.chat_completion;

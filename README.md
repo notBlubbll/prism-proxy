@@ -53,7 +53,7 @@ and the following IDs to `/v1` on the same PrismRouter host:
 | Local endpoint | Root model IDs |
 | --- | --- |
 | `/v1/messages` | `claude-opus-4-5`, `claude-sonnet-4-6`, `claude-sonnet-5` |
-| `/v1/chat/completions` | `deepseek-v4-flash`, `deepseek-v4-pro`, `Kimi-K2.6`, `Kimi-K2.7-Code`, `grok-4.7` |
+| `/v1/chat/completions` | `deepseek-v4-flash`, `deepseek-v4-pro`, `Kimi-K2.6`, `Kimi-K2.7-Code`, `grok-4.7`, `fas/deepseek-v4.1-flash-1017`, `fas/glm-5.2`, `fas/glm-5.3-flash`, `fas/qwen-3.8-27b-uncensored`, `prism/auto`, `prism/auto-human`, `prism/caveman` |
 | `/v1/images/generations`, `/v1/images/edits` | `gpt-image-2` |
 
 `GET /v1/models` also includes these root IDs when the key's root catalog lists
@@ -65,8 +65,9 @@ the ping list never names it.
 
 Copy [`opencode.prism.json`](./opencode.prism.json) into your OpenCode config,
 or merge its `providers.prism` block. It points at
-`http://127.0.0.1:17334/v1` and mirrors the catalog the gateway currently
-returns: eight chat models and one image model.
+`http://127.0.0.1:17334/v1` and ships the original nine models. The usage panel
+adds any other model the proxy's `/v1/models` lists, so new root aliases appear
+without editing the file.
 Use `prism/gpt-image-2` for image generation; it is not a session chat model.
 
 The provider's `apiKey` is `{env:PRISM_API_KEY}`. With a key in `keys.json` the
