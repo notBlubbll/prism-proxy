@@ -26,11 +26,11 @@ function chatCatalog(entries) {
   }).sort();
 }
 
-const catalogRpc = { id: "prism-usage.catalog", events: {}, methods: {
+const catalogRpc = { id: "prism.catalog", events: {}, methods: {
   sync: { input: { type: "object", additionalProperties: false }, output: { type: "array", items: { type: "string" } } },
 } };
 
-const schedulingRpc = { id: "prism-usage.scheduling", events: {}, methods: {
+const schedulingRpc = { id: "prism.scheduling", events: {}, methods: {
   control: { input: { type:"object", required:["action","session"], properties:{ action:{enum:["focus","unfocus","pause","resume"]}, session:{type:"string"}, owner:{type:"string"} }, additionalProperties:false }, output:{type:"boolean"} },
 } };
 
@@ -75,8 +75,11 @@ function applyAdaptiveThinking(model) {
 async function setupScheduling(ctx, endpoint) {
   await ctx.rpc.register(schedulingRpc, { async control(command) {
     if (!["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname)) throw new Error("Session scheduling requires a local proxy");
+    // `connection: close` avoids reusing a pooled loopback socket right at
+    // Node's 5s keepAliveTimeout boundary (which matches the 5s focus renewal
+    // interval and otherwise surfaces sporadic ECONNRESET 500s).
     const response = await fetch(new URL('/admin/scheduling', endpoint), {
-      method:'POST', headers:{'x-prism-admin':'1','content-type':'application/json'}, body:JSON.stringify(command), redirect:'error', signal:AbortSignal.timeout(4000),
+      method:'POST', headers:{'x-prism-admin':'1','content-type':'application/json','connection':'close'}, body:JSON.stringify(command), redirect:'error', signal:AbortSignal.timeout(4000),
     });
     if (!response.ok) throw new Error(`Scheduling control returned HTTP ${response.status}`);
     return true;
@@ -118,9 +121,26 @@ async function setupScheduling(ctx, endpoint) {
       if (!info?.parentID || info.fork || info.parentID === sessionID || ancestors.includes(info.parentID)) break;
       id = info.parentID;
       ancestors.push(id);
+      // Whether THIS session inherits from THIS specific ancestor depends on
+      // this session's own creation time against that ancestor's background
+      // window, so this check can never be skipped for the immediate parent.
       if (!inherited) {
         const periods = await ctx.storage.get(`background-turns:${id}`) || [];
         inherited = periods.some(p => p.start <= info.time.created && (p.open || info.time.created < p.end));
+      }
+      // Past the immediate parent, reuse an already-resolved ancestor's own
+      // family instead of continuing to walk the rest of the chain one level
+      // at a time from scratch: this turns an O(depth) walk, two awaited
+      // calls per level, into amortized O(1) once any ancestor in the chain
+      // has been resolved even once. Switching to a session deep in a
+      // subagent tree - common after a long session with many nested
+      // subagents - could otherwise take seconds, since this runs on every
+      // 'context' hook invocation for an uncached session, not just once ever.
+      if (families.has(id)) {
+        const cached = families.get(id);
+        ancestors.push(...cached.ancestors);
+        inherited = inherited || cached.inherited;
+        break;
       }
     }
     const value = {ancestors,inherited};
@@ -143,7 +163,7 @@ async function setupScheduling(ctx, endpoint) {
 }
 
 export default {
-  id: "prism-usage",
+  id: "prism",
   async setup(ctx) {
     const endpoint = new URL("v1/models", new URL(".", ctx.options?.usageEndpoint || "http://127.0.0.1:17334/usage"));
     await setupScheduling(ctx,endpoint);

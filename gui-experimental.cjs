@@ -14,14 +14,56 @@
 const { Plugin, Panel, MenuItem, Command, ComposerPill, Registry, Contract } = require("@opencode/plugin/gui");
 const { createComponent, createEffect, createSignal, onCleanup } = require("solid-js");
 const { insert } = require("solid-js/web");
-const catalogRpc = { id: "prism-usage.catalog", events: {}, methods: {
+const catalogRpc = { id: "prism.catalog", events: {}, methods: {
   sync: { input: { type: "object", additionalProperties: false }, output: { type: "array", items: { type: "string" } } },
 } };
-const schedulingRpc = { id:'prism-usage.scheduling', events:{}, methods:{control:{input:{type:'object',required:['action','session'],properties:{action:{enum:['pause','resume','focus','unfocus']},session:{type:'string'},owner:{type:'string'}},additionalProperties:false},output:{type:'boolean'}}} };
+const schedulingRpc = { id:'prism.scheduling', events:{}, methods:{control:{input:{type:'object',required:['action','session'],properties:{action:{enum:['pause','resume','focus','unfocus']},session:{type:'string'},owner:{type:'string'}},additionalProperties:false},output:{type:'boolean'}}} };
+// Mirrors the server's ProxyRpc (index.js): usage, status, keysList, keysUpdate,
+// ping all go over this instead of raw fetch to 127.0.0.1, so the panel works
+// the same whether it's running alongside the proxy or on a different machine.
+// Deliberately absent here too: key reveal stays HTTP-only and loopback-restricted.
+const panelObj = { type: "object", additionalProperties: true };
+const panelRpc = { id: "prism.panel", events: {}, methods: {
+  usage: { input: panelObj, output: panelObj },
+  status: { input: panelObj, output: panelObj },
+  keysList: { input: panelObj, output: panelObj },
+  keysUpdate: {
+    input: panelObj,
+    output: panelObj,
+    errors: {
+      rejected: {
+        type: "object",
+        properties: { status: { type: "number" }, error: { type: "string" } },
+        required: ["status", "error"],
+        additionalProperties: false,
+      },
+    },
+  },
+  ping: { input: panelObj, output: panelObj },
+} };
+// RPC goes through ctx.client, which the docs say "changes after the server
+// restarts" - but a GUI setup() runs once per Desktop window, and an already
+// open window's ctx (captured once at setup time) was observed to stay dead
+// after a server-side reload/restart even though ctx.client is read fresh on
+// every call below; reopening the panel tab alone doesn't help either, since
+// that only reruns render(), not setup(). Falling back to the same raw HTTP
+// endpoints this RPC surface replaced keeps the panel working through that,
+// without requiring the user to reopen the app. RPC is still tried first and
+// is what actually lets the panel work with the proxy on a different machine.
+async function httpJson(url, opts) {
+  const r = await fetch(url, { cache: "no-store", ...opts });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+  return j;
+}
 
 // Live retry state from the proxy's /status, read by the composer pill. One
 // signal for every window, refreshed once a second.
 const [proxyStatus, setProxyStatus] = createSignal(null);
+// Last fetched panel snapshots cached at module scope so switching sessions
+// (which mounts a fresh panel DOM before the first refresh settles) renders
+// immediately with current data instead of showing "…" / empty tables for 5s+.
+const panelCache = { data: null, sessions: [], keys: [], pins: {}, slots: {}, overflowActive: {}, catalog: null, catalogDue: 0 };
 
 const WINDOWS = ["24u", "24h", "7d", "30d", "all"];
 
@@ -135,7 +177,7 @@ function money(n) {
 
 const BORDER = "1px solid rgba(127,127,127,.18)";
 
-function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control) {
+function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel) {
   const sessionId = () => {
     try { return typeof getSessionId === "function" ? getSessionId() : null; } catch { return null; }
   };
@@ -489,8 +531,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   unused.append(unusedHeading, tools, catalogNote, unusedList);
   root.appendChild(unused);
 
-  let catalog = null;
-  let catalogDue = 0;
+  let catalog = panelCache.catalog;
+  let catalogDue = panelCache.catalogDue;
   let catalogError = false;
   let usedIds = null;
   let lastList = "";
@@ -529,10 +571,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     setSyncing(true);
     try {
       catalog = await syncModels();
+      panelCache.catalog = catalog;
       catalogError = false;
     } catch { catalogError = true; }
     finally {
       catalogDue = Date.now() + (catalogError ? 60000 : 15 * 60000);
+      panelCache.catalogDue = catalogDue;
       setSyncing(false);
       if (!catalogAbort.signal.aborted) showUnused();
     }
@@ -545,7 +589,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- sessions ------------------------------------------------------------
   // Who is using which key right now. One session is glued to one key, so this is
   // also the answer to "which key is busy".
-  let sessions = [];
+  let sessions = panelCache.sessions;
   const sessionsBox = document.createElement("div");
   sessionsBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
   const sessionsHead = document.createElement("div");
@@ -900,8 +944,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     waiting.style.cssText = "opacity:.6";
     pingOut.appendChild(waiting);
     try {
-      const r = await fetch(endpoint.replace(/\/usage\/?$/, "/ping"), { method: "POST", cache: "no-store" });
-      const j = await r.json();
+      const j = await panel.ping({});
       pingOut.textContent = "";
       const results = j.results || [];
       if (!results.length) {
@@ -959,8 +1002,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // ---- keys ---------------------------------------------------------------
   // The gateway meters each key separately, so a second key is a second set of
   // per-model windows. Stored next to the plugin, never in opencode.json.
-  let keys = [];
-  let pins = {};
+  let keys = panelCache.keys;
+  let pins = panelCache.pins;
   const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
   const keyBox = document.createElement("div");
   keyBox.style.cssText = "border-top:" + BORDER + ";padding-top:10px;display:flex;flex-direction:column;gap:6px";
@@ -1165,11 +1208,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // key list, pins, and the note.
   async function saveKeys(payload) {
     try {
-      const r = await fetch(keysUrl, { method: "POST", cache: "no-store", body: JSON.stringify(payload) });
-      const j = await r.json();
-      if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
+      const j = await panel.keysUpdate(payload);
       keys = j.keys || [];
       pins = j.pins || {};
+      panelCache.keys = keys;
+      panelCache.pins = pins;
       keySig = JSON.stringify([keys, pins, sessionId()]);
       renderKeys();
       keyNote.textContent = "saved to keys.json - each session sticks to one key";
@@ -1180,12 +1223,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   renderKeys();
 
-  let data = null;
+  let data = panelCache.data;
   let error = null;
   // Live slot usage per model: used requests in the current window vs the cap.
-  let slots = {};
+  let slots = panelCache.slots;
   // model -> { count, from[] } for overflow traffic in flight (from /status).
-  let overflowActive = {};
+  let overflowActive = panelCache.overflowActive;
 
   function slotCell(el, name) {
     const s = slots[name];
@@ -1349,32 +1392,44 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       (inputs.unknown ? ` · ${inputs.unknown.toLocaleString()} input tokens with unknown cache status` : "");
   }
 
-  const born = Date.now();
   let inFlight = false;
-  async function refresh() {
-    if (!root.isConnected && Date.now() - born > 15000) { clearInterval(timer); return; }
+  async function refresh(initial = false) {
+    // On the initial call from buildPanel(), Solid hasn't attached `root` to
+    // the document yet (`root.isConnected` is false until render() returns).
+    // Skipping that call used to force the panel to sit empty/stale for a full
+    // `refreshMs` (5s) interval every time a session mounted. Only skip later
+    // interval ticks while the panel is hidden/detached, and never kill the
+    // timer (mobile.cached keeps the instance alive across tab switches).
+    if (!initial && !root.isConnected) return;
     if (inFlight) return;
     if (Date.now() >= catalogDue) void syncCatalog();
     inFlight = true;
     setRefreshing(true);
     try {
-      const [usageRes, statusRes, keysRes] = await Promise.all([
-        fetch(endpoint, { cache: "no-store" }),
-        fetch(endpoint.replace(/\/usage\/?$/, "/status"), { cache: "no-store" }).catch(() => null),
-        fetch(keysUrl, { cache: "no-store" }).catch(() => null),
+      // Reuse the live `proxyStatus()` signal if it was just fetched instead
+      // of issuing a duplicate `panel.status()` RPC on every refresh.
+      const liveStatus = proxyStatus();
+      const [usageResult, keysResult, statusResult] = await Promise.allSettled([
+        panel.usage({}),
+        panel.keysList({}),
+        liveStatus ? Promise.resolve(liveStatus) : panel.status({}),
       ]);
-      if (!usageRes.ok) throw new Error("HTTP " + usageRes.status);
-      data = await usageRes.json();
+      if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
+      data = usageResult.value;
+      panelCache.data = data;
       error = null;
-      if (keysRes && keysRes.ok) {
-        const kj = await keysRes.json();
+      if (keysResult.status === "fulfilled") {
+        const kj = keysResult.value;
         if (Array.isArray(kj.sessions)) {
           sessions = kj.sessions;
+          panelCache.sessions = sessions;
           renderSessions();
         }
         if (Array.isArray(kj.keys)) {
           keys = kj.keys;
           pins = kj.pins || {};
+          panelCache.keys = keys;
+          panelCache.pins = pins;
           // Re-render only when something the rows show has changed, so an open
           // Edit is not rebuilt by the 5-second poll.
           const sig = JSON.stringify([keys, pins, sessionId()]);
@@ -1389,8 +1444,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       // caps so a model with no traffic yet still shows "0/6".
       slots = {};
       overflowActive = {};
-      if (statusRes && statusRes.ok) {
-        const s = await statusRes.json();
+      if (statusResult.status === "fulfilled") {
+        const s = statusResult.value;
         overflowActive = (s.overflow && s.overflow.active) || {};
         for (const [name, v] of Object.entries(s.models || {})) {
           slots[name] = { used: v.used || 0, max: v.max || 0, tokensUsed: v.tokensUsed || 0, tokenMax: v.tokenMax || 0 };
@@ -1408,6 +1463,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         for (const [name, v] of Object.entries(slots)) {
           if (!v.tokenMax) v.tokenMax = tokenCap(name);
         }
+        panelCache.slots = slots;
+        panelCache.overflowActive = overflowActive;
       }
     } catch (e) {
       error = (e && e.message) || "unreachable";
@@ -1422,7 +1479,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const timer = setInterval(refresh, refreshMs);
   onCleanup(() => { clearInterval(timer); clearTimeout(copyTimer); catalogAbort.abort(); });
   paint();
-  refresh();
+  refresh(true);
   return root;
 }
 
@@ -1430,12 +1487,28 @@ module.exports = {
   default: Plugin.define({
     i18n: { en: { title: "Prism usage", heading: "Usage" } },
     setup(ctx) {
+      // Only used now to build the key-reveal URL: that one route deliberately
+      // stays raw HTTP, loopback-restricted, and off the RPC surface, so it only
+      // ever works when the panel and the proxy share a machine. Everything else
+      // goes through RPC via panel below, which resolves through the session's
+      // own server instead of a hardcoded host, so it works the same whether the
+      // proxy is local or on another machine.
       const endpoint = (ctx.options && ctx.options.usageEndpoint) || "http://127.0.0.1:17334/usage";
       const refreshMs = Math.max(1000, Number(ctx.options && ctx.options.refreshMs) || 5000);
       const key = `${ctx.id}:usage`;
-      const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
       const owner = crypto.randomUUID();
       const control = (action,session) => ctx.client.rpc(schedulingRpc).control({action,session,owner});
+      const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
+      const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
+      const pingUrl = endpoint.replace(/\/usage\/?$/, "/ping");
+      const panel = {
+        usage: () => ctx.client.rpc(panelRpc).usage({}).catch(() => httpJson(endpoint)),
+        status: () => ctx.client.rpc(panelRpc).status({}).catch(() => httpJson(statusUrl)),
+        keysList: () => ctx.client.rpc(panelRpc).keysList({}).catch(() => httpJson(keysUrl)),
+        keysUpdate: (payload) => ctx.client.rpc(panelRpc).keysUpdate(payload || {})
+          .catch(() => httpJson(keysUrl, { method: "POST", body: JSON.stringify(payload || {}) })),
+        ping: (input) => ctx.client.rpc(panelRpc).ping(input || {}).catch(() => httpJson(pingUrl, { method: "POST" })),
+      };
       let lastFocus, renewed = 0;
       function publishFocus() {
         const id = document.hasFocus() && !document.hidden ? ctx.sessions?.current()?.id : null;
@@ -1448,18 +1521,24 @@ module.exports = {
       window.addEventListener('blur',publishFocus);
       window.addEventListener('focus',publishFocus);
 
-      // Proxy retry state for the pill: poll /status once a second.
+      // Proxy retry state for the pill: poll status over RPC once a second,
+      // skipping a tick if the previous call hasn't finished yet so slow
+      // networks never pile up overlapping requests in the client queue.
+      let statusInFlight = false;
       const statusTimer = setInterval(async () => {
         publishFocus();
+        if (statusInFlight) return;
+        statusInFlight = true;
         try {
-          const r = await fetch(statusUrl, { cache: "no-store" });
-          setProxyStatus(r.ok ? await r.json() : null);
+          setProxyStatus(await panel.status());
         } catch {
           setProxyStatus(null);
+        } finally {
+          statusInFlight = false;
         }
       }, 1000);
 
-      const providers = Registry.define("prism-usage.working-providers");
+      const providers = Registry.define("prism.working-providers");
       ctx.add(providers, {
         id: "prism",
         show: (input) => {
@@ -1481,7 +1560,7 @@ module.exports = {
           return ctx.list(providers).find((entry) => entry.id === provider)?.show(input);
         },
       };
-      ctx.provide(Contract.define("prism-usage.working"), working);
+      ctx.provide(Contract.define("prism.working"), working);
       ctx.add(ComposerPill, { id: "working", order: 5, show: working.show });
 
       const tab = {
@@ -1517,7 +1596,7 @@ module.exports = {
           const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
           const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
           return info;
-        }, () => ctx.client.rpc(catalogRpc).sync({}), control),
+        }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel),
       });
 
       ctx.add(MenuItem, () => ({

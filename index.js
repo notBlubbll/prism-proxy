@@ -16,6 +16,20 @@
 //         retry-listen, raw http(s) sockets, streaming passthrough,
 //         global sliding-window limiter, key pool, 429 learn + retry,
 //         /healthz + /status + /usage.
+//
+// AGENT NOTE - do not run `opencode reload` or `opencode service restart`
+// after editing this file (or gui-experimental.cjs). OpenCode watches plugin
+// files and reloads them live on save; that path is graceful and keeps the
+// Desktop GUI panel's connection alive. A manual `opencode reload`/`service
+// restart` is a forceful, ungraceful path instead - it was confirmed to break
+// the already-open Desktop panel (it stops polling entirely and needs the
+// panel tab reopened, or in the worst case the whole app restarted, to
+// recover) even though the underlying code change was correct. Just edit the
+// file and let the automatic reload apply it; don't force a reload yourself.
+// (/admin/reload on this proxy's own HTTP port is a separate, narrower thing:
+// it only swaps this file's request-handling code and does not touch the
+// plugin's ctx.rpc registration at all, so it can't substitute for the above
+// and isn't needed either when the automatic plugin reload already applies.)
 
 import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -26,6 +40,7 @@ import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import usagePlugin from "./server/usage.js";
 const policyModule = new URL('./queue-policy.mjs', import.meta.url);
 if (globalThis.__prismHotReloading) policyModule.searchParams.set('reload', Date.now());
 const { requestWindow, chooseTicket } = await import(policyModule.href);
@@ -220,7 +235,20 @@ const QUEUE_LOG_MS = 5000;
 // to an in-memory ring, so /usage can report 24h / 7d / 30d / all-time windows.
 // Records are pruned at 30 days; lifetime totals live in the JSON snapshot.
 const USAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
-const usage = { since: Date.now(), records: [], lifetime: {}, loaded: false };
+// Reused across reloads via globalThis, same as globalThis.__prismProxyServer
+// below: every one of these is plain module-level state otherwise, so without
+// this guard a reload creates a fresh, empty copy. The HTTP listener is kept
+// running through reloads and bound to whichever module instance first
+// created it, so real traffic keeps updating that instance's state forever;
+// anything that reads this state through a freshly re-registered RPC handler
+// from a later reload would otherwise see empty data even while the HTTP
+// endpoints answering the exact same question report real, growing numbers.
+function replaceArray(arr, next) {
+  arr.length = 0;
+  arr.push(...next);
+  return arr;
+}
+const usage = (globalThis.__prismUsage ||= { since: Date.now(), records: [], lifetime: {}, loaded: false });
 
 function loadUsage() {
   if (usage.loaded) return;
@@ -712,8 +740,8 @@ class ModelLimiter {
   }
 }
 
-const limiters = new Map();
-const globalLimiters = new Map();
+const limiters = (globalThis.__prismLimiters ||= new Map());
+const globalLimiters = (globalThis.__prismGlobalLimiters ||= new Map());
 
 function limiterFor(model, slot = 0) {
   if (!model) return null;
@@ -778,7 +806,7 @@ function afterReservation(lim, first, now) {
   return shadow;
 }
 
-const holds = new Map();
+const holds = (globalThis.__prismHolds ||= new Map());
 let focus = { session: null, until: 0 };
 const belongsTo = (t, id) => t.session === id || t.ancestors.includes(id);
 function refreshHolds(now) {
@@ -929,7 +957,7 @@ function parseOverflow(src) {
 }
 
 const OVERFLOW = parseOverflow(process.env.PRISM_PROXY_OVERFLOW || "");
-const overflowStats = new Map(); // from -> { to, count }
+const overflowStats = (globalThis.__prismOverflowStats ||= new Map()); // from -> { to, count }
 // Overflow traffic that is in flight right now: target -> { count, from: Set }.
 // The panel marks those models with a * while they are serving someone else's
 // requests.
@@ -994,11 +1022,11 @@ const KEYS_FILE = process.env.PRISM_PROXY_KEYS_FILE ||
 const LEGACY_KEYS_FILE = path.join(HOME_DIR, ".prism-keys.json");
 const MAX_KEYS = 8;
 const CORS_HEADERS = { "cache-control": "no-store", "access-control-allow-origin": "*" };
-let keyPool = [];
+const keyPool = (globalThis.__prismKeyPool ||= []);
 let keyCursor = 0;
 // sessionId -> 1-based key slot. A session is glued to one key: its requests
 // follow that key's windows, and a second session on another key has its own.
-const sessionKeyPins = new Map();
+const sessionKeyPins = (globalThis.__prismSessionKeyPins ||= new Map());
 // A session counts toward its key's load only while it is live: seen within the
 // last half hour. Pins of sessions that stopped long ago must not push new ones
 // away from a key that is actually idle. Pins are forgotten after two weeks.
@@ -1006,7 +1034,7 @@ const SESSION_LIVE_MS = 30 * 60 * 1000;
 const SESSION_PIN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 // sessionId -> { last, active, requests, model }. `last` is persisted so a
 // restart does not make every live session look dead.
-const sessionActivity = new Map();
+const sessionActivity = (globalThis.__prismSessionActivity ||= new Map());
 
 function touchSession(sid, model) {
   const a = sessionActivity.get(sid) || { last: 0, active: 0, requests: 0, model: null, spilledFrom: null };
@@ -1084,7 +1112,7 @@ function loadKeys() {
     }
   }
   const fromEnv = String(process.env.PRISM_PROXY_KEYS || "").split(",");
-  keyPool = [...new Set([...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS);
+  replaceArray(keyPool, [...new Set([...fromEnv, ...fromFile].map((k) => String(k || "").trim()).filter(Boolean))].slice(0, MAX_KEYS));
 
   if (migrate) {
     saveKeys();
@@ -1196,12 +1224,12 @@ function keysReport() {
       queued: queued.length, sending: Math.max(0, a.active - queued.length),
       next: !!queued[0] && lim.nextTicket === queued[0],
       wait: lim?.nextTicket && queued.includes(lim.nextTicket) ? lim.snapshot(now).wait : null,
-      background: queued[0]?.background ?? (a.active > 0 && a.background),
-      heldBy, holdUntil: holds.get(heldBy)?.until,
-      parentID: a.ancestors?.[0],
+      background: Boolean(queued[0]?.background ?? (a.active > 0 && a.background)),
+      heldBy: heldBy ?? null, holdUntil: holds.get(heldBy)?.until ?? null,
+      parentID: a.ancestors?.[0] ?? null,
       active: a.active,
       requests: a.requests,
-      model: a.model,
+      model: a.model ?? null,
       from: a.spilledFrom || null,
       idleMs: Math.max(0, now - a.last),
     });
@@ -1228,7 +1256,10 @@ const PING_TIMEOUT_MS = Number(process.env.PRISM_PROXY_PING_TIMEOUT_MS) || 30000
 // The slot wait shares the same deadline: a ping returns within PING_TIMEOUT_MS
 // whether it was waiting for a limiter slot or for the upstream reply.
 const PING_MAX_WAIT_MS = Math.min(Number(process.env.PRISM_PROXY_PING_WAIT_MS) || 180000, PING_TIMEOUT_MS);
-let lastAuthHeader = null; // most recent gateway credential seen on a real request
+// A reassigned primitive, unlike the Maps/arrays/objects above: wrapped in an
+// object so the globalThis guard can keep it in sync across reloads too,
+// since reassigning a destructured primitive wouldn't write back through.
+const authState = (globalThis.__prismAuthState ||= { lastAuthHeader: null }); // most recent gateway credential seen on a real request
 
 async function pingModel(model, auth, pingSlot = 0) {
   const started = Date.now();
@@ -1324,7 +1355,7 @@ const VISION_MODEL = process.env.PRISM_PROXY_VISION_MODEL || VISION_MODEL_DEFAUL
 const VISION_TARGETS = (process.env.PRISM_PROXY_VISION_TARGETS || VISION_TARGETS_DEFAULT)
   .split(",").map((s) => s.trim()).filter(Boolean);
 const VISION_PROMPT = process.env.PRISM_PROXY_VISION_PROMPT || VISION_PROMPT_DEFAULT;
-const visionCache = new Map();
+const visionCache = (globalThis.__prismVisionCache ||= new Map());
 
 // ---- compaction handling ---------------------------------------------------
 // Compaction is the one request whose failure kills the whole turn: OpenCode
@@ -1500,12 +1531,12 @@ async function visionHandoff(rawBody, model, auth, force = false, slot = 0, sess
 
 // ---- upstream plumbing -----------------------------------------------------
 
-const PROXY_STATE = { active: 0, queued: 0, started: Date.now(), requests: 0, retries: 0, retries5xx: 0 };
+const PROXY_STATE = (globalThis.__prismProxyState ||= { active: 0, queued: 0, started: Date.now(), requests: 0, retries: 0, retries5xx: 0 });
 
 // Live retry state per OpenCode session, for the composer pill. Keyed by the
 // x-opencode-session-id header OpenCode sends with every request.
-const sessionRetries = new Map();
-const recentErrors = [];
+const sessionRetries = (globalThis.__prismSessionRetries ||= new Map());
+const recentErrors = (globalThis.__prismRecentErrors ||= []);
 function recordHttpError(status, model, req) {
   if (!(status >= 400)) return;
   recentErrors.unshift({ at: Date.now(), status, model, sessionID: req.headers['x-opencode-session-id'] || req.headers['x-opencode-session'] || null });
@@ -1533,6 +1564,83 @@ function sessionRetryReport(now) {
     out[id] = { retries: e.retries, status: e.status, model: e.model, ageMs: now - e.since };
   }
   return out;
+}
+
+// Shared by GET /status and the RPC status method, so the Desktop panel sees
+// the same shape (live rate meters, overflow, recent errors, configured caps)
+// whichever transport reaches it over.
+function statusReport() {
+  const now = Date.now();
+  // Each key slot has its own windows. The account total is the per-key cap
+  // times the number of keys: usage is summed across slots, the cap is not.
+  const accountKeys = Math.max(1, keyPool.length);
+  const global = {};
+  for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
+  const models = {};
+  for (const lim of limiters.values()) {
+    const snap = lim.snapshot(now);
+    const cur = models[lim.model];
+    if (!cur) { models[lim.model] = { ...snap }; continue; }
+    cur.used += snap.used;
+    cur.tokensUsed += snap.tokensUsed;
+    cur.total += snap.total;
+    cur.throttled += snap.throttled;
+    cur.retries += snap.retries;
+    cur.shed += snap.shed;
+    cur.blockedMs = Math.max(cur.blockedMs, snap.blockedMs);
+  }
+  for (const [name, m] of Object.entries(models)) {
+    const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
+    const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
+    m.max = cfg ? cfg.max * accountKeys : 0;
+    m.tokenMax = tok ? tok.max * accountKeys : 0;
+  }
+  return {
+    proxy: "prism-proxy",
+    instance: INSTANCE_ID,
+    upstream: UPSTREAM.href,
+    uptimeMs: now - PROXY_STATE.started,
+    active: PROXY_STATE.active,
+    queued: PROXY_STATE.queued,
+    requests: PROXY_STATE.requests,
+    retries429: PROXY_STATE.retries,
+    vision: {
+      enabled: VISION_ENABLED,
+      model: VISION_MODEL,
+      targets: VISION_TARGETS,
+      cachedCaptions: visionCache.size,
+    },
+    overflow: {
+      rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
+      spills: Object.fromEntries(overflowStats),
+      // target -> spills in the last minute (count), how many are still running
+      // (inFlight) and which models they came from
+      active: overflowReport(now),
+    },
+    sessions: sessionRetryReport(now),
+    recentErrors,
+    retries5xx: PROXY_STATE.retries5xx || 0,
+    compaction: {
+      enabled: COMPACTION_ENABLED,
+      handoffModel: COMPACTION_MODEL,
+      minPromptChars: COMPACTION_MIN_CHARS,
+      handoffs: PROXY_STATE.compactionHandoffs || 0,
+    },
+    keys: accountKeys,
+    // Account totals: the per-key caps times the configured key count.
+    globalLimits: {
+      paceStartPercent: Math.round(GLOBAL_PACE_START * 10000) / 100,
+      requests: GLOBAL_LIMIT ? `${GLOBAL_LIMIT.max * accountKeys}/${GLOBAL_LIMIT.windowMs / 1000}s` : "off",
+      tokens: GLOBAL_TOKEN_LIMIT ? `${GLOBAL_TOKEN_LIMIT.max * accountKeys}/${GLOBAL_TOKEN_LIMIT.windowMs / 1000}s` : "off",
+    },
+    global,
+    limits: Object.fromEntries(
+      [...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
+    tokenLimits: Object.fromEntries(
+      [...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
+    models,
+    updated: now,
+  };
 }
 
 function upstreamRequest(target, opts) {
@@ -1799,44 +1907,8 @@ async function handle(req, res) {
       let body = {};
       try { body = JSON.parse(raw.toString("utf8") || "{}"); } catch {}
 
-      if (Array.isArray(body.keys)) {
-        keyPool = [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS);
-      } else if (Number.isInteger(body.set) && typeof body.key === "string" && body.key.trim()) {
-        // Address one slot directly, which is what the panel's Key 1 / Key 2
-        // fields use.
-        const n = body.set;
-        if (n < 1 || n > MAX_KEYS) return sendJson(res, 400, JSON.stringify({ error: `slot must be 1..${MAX_KEYS}` }));
-        const k = body.key.trim();
-        while (keyPool.length < n) keyPool.push("");
-        keyPool[n - 1] = k;
-        keyPool = keyPool.filter(Boolean).slice(0, MAX_KEYS);
-      } else if (body.pin && typeof body.pin.session === "string" && Number.isInteger(body.pin.key)) {
-        const slot = body.pin.key;
-        if (slot < 1 || slot > keyPool.length) {
-          return sendJson(res, 400, JSON.stringify({ error: `no key ${slot}; ${keyPool.length} configured` }));
-        }
-        sessionKeyPins.set(body.pin.session, slot);
-        const a = sessionActivity.get(body.pin.session);
-        if (a) a.slots = []; // reset: the old slots were on a different key's limiter
-        log(`pinned session ${body.pin.session} to key ${slot}`);
-      } else if (typeof body.unpin === "string") {
-        sessionKeyPins.delete(body.unpin);
-        log(`unpinned session ${body.unpin}`);
-      } else if (typeof body.add === "string" && body.add.trim()) {        const k = body.add.trim();
-        if (keyPool.includes(k)) return sendJson(res, 409, JSON.stringify({ error: "key already configured" }));
-        if (keyPool.length >= MAX_KEYS) return sendJson(res, 409, JSON.stringify({ error: `at most ${MAX_KEYS} keys` }));
-        keyPool.push(k);
-      } else if (Number.isInteger(body.remove) && body.remove >= 1) {
-        if (body.remove <= keyPool.length) {
-          keyPool.splice(body.remove - 1, 1);
-          remapPinsAfterRemoval(body.remove);
-        }
-      } else {
-        return sendJson(res, 400, JSON.stringify({ error: 'send {"keys":[...]}, {"add":"<key>"} or {"remove":<index>}' }));
-      }
-
-      saveKeys();
-      log(`keys updated: ${keyPool.length} configured (${keyPool.map(maskKey).join(", ") || "none"})`);
+      const result = applyKeysUpdate(body);
+      if (!result.ok) return sendJson(res, result.status, JSON.stringify({ error: result.error }));
       return send(res, 200, "application/json", JSON.stringify(keysReport(), null, 2) + "\n", CORS_HEADERS);
     }
   }
@@ -1854,11 +1926,11 @@ async function handle(req, res) {
       : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
         .split(",").map((s) => s.trim()).filter(Boolean);
 
-    const auth = req.headers.authorization || lastAuthHeader;
+    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
     log(`ping ${models.length} model(s) via POST /ping: ${models.join(" ")}`);
-    const results = await pingModels(models, auth);
-    log(`ping done: ${results.map((r) => `${r.model}=${r.ok ? "ok" : r.skipped ? "skipped" : "fail"}`).join(" ")}`);
-    return send(res, 200, "application/json", JSON.stringify({ updated: Date.now(), prompt: PING_PROMPT, results }, null, 2) + "\n",
+    const reply = await runPing({ models });
+    log(`ping done: ${reply.results.map((r) => `${r.model}=${r.ok ? "ok" : r.skipped ? "skipped" : "fail"}`).join(" ")}`);
+    return send(res, 200, "application/json", JSON.stringify(reply, null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/usage") {
@@ -1866,77 +1938,8 @@ async function handle(req, res) {
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/status") {
-    const now = Date.now();
-    // Each key slot has its own windows. The account total is the per-key cap
-    // times the number of keys: usage is summed across slots, the cap is not.
-    const accountKeys = Math.max(1, keyPool.length);
-    const global = {};
-    for (const [name, lim] of globalLimiters) global[name] = lim.snapshot(now);
-    const models = {};
-    for (const lim of limiters.values()) {
-      const snap = lim.snapshot(now);
-      const cur = models[lim.model];
-      if (!cur) { models[lim.model] = { ...snap }; continue; }
-      cur.used += snap.used;
-      cur.tokensUsed += snap.tokensUsed;
-      cur.total += snap.total;
-      cur.throttled += snap.throttled;
-      cur.retries += snap.retries;
-      cur.shed += snap.shed;
-      cur.blockedMs = Math.max(cur.blockedMs, snap.blockedMs);
-    }
-    for (const [name, m] of Object.entries(models)) {
-      const cfg = LIMITS.get(name) || LIMIT_FALLBACK;
-      const tok = TOKEN_LIMITS.get(name) || TOKEN_FALLBACK;
-      m.max = cfg ? cfg.max * accountKeys : 0;
-      m.tokenMax = tok ? tok.max * accountKeys : 0;
-    }
-    return send(res, 200, "application/json", JSON.stringify({
-      proxy: "prism-proxy",
-      instance: INSTANCE_ID,
-      upstream: UPSTREAM.href,
-      uptimeMs: now - PROXY_STATE.started,
-      active: PROXY_STATE.active,
-      queued: PROXY_STATE.queued,
-      requests: PROXY_STATE.requests,
-      retries429: PROXY_STATE.retries,
-      vision: {
-        enabled: VISION_ENABLED,
-        model: VISION_MODEL,
-        targets: VISION_TARGETS,
-        cachedCaptions: visionCache.size,
-      },
-      overflow: {
-        rules: Object.fromEntries([...OVERFLOW].map(([k, v]) => [k, `${v.to}:${v.maxWaitMs / 1000}s`])),
-        spills: Object.fromEntries(overflowStats),
-        // target -> spills in the last minute (count), how many are still running
-        // (inFlight) and which models they came from
-        active: overflowReport(now),
-      },
-      sessions: sessionRetryReport(now),
-      recentErrors,
-      retries5xx: PROXY_STATE.retries5xx || 0,
-      compaction: {
-        enabled: COMPACTION_ENABLED,
-        handoffModel: COMPACTION_MODEL,
-        minPromptChars: COMPACTION_MIN_CHARS,
-        handoffs: PROXY_STATE.compactionHandoffs || 0,
-      },
-      keys: accountKeys,
-      // Account totals: the per-key caps times the configured key count.
-      globalLimits: {
-        paceStartPercent: Math.round(GLOBAL_PACE_START * 10000) / 100,
-        requests: GLOBAL_LIMIT ? `${GLOBAL_LIMIT.max * accountKeys}/${GLOBAL_LIMIT.windowMs / 1000}s` : "off",
-        tokens: GLOBAL_TOKEN_LIMIT ? `${GLOBAL_TOKEN_LIMIT.max * accountKeys}/${GLOBAL_TOKEN_LIMIT.windowMs / 1000}s` : "off",
-      },
-      global,
-      limits: Object.fromEntries(
-        [...LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
-      tokenLimits: Object.fromEntries(
-        [...TOKEN_LIMITS].filter(([k]) => k !== "*").map(([k, v]) => [k, `${v.max * accountKeys}/${v.windowMs / 1000}s`])),
-      models,
-      updated: now,
-    }, null, 2) + "\n", { "cache-control": "no-store", "access-control-allow-origin": "*" });
+    return send(res, 200, "application/json", JSON.stringify(statusReport(), null, 2) + "\n",
+      { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
 
   let body = await readBody(req);
@@ -1978,7 +1981,7 @@ async function handle(req, res) {
   const sessionAct = sessionId ? touchSession(sessionId, model) : null;
   if (sessionAct) { sessionAct.active++; sessionAct.ancestors = policy.ancestors; sessionAct.background = policy.background; }
   try {
-    if (req.headers.authorization) lastAuthHeader = req.headers.authorization;
+    if (req.headers.authorization) authState.lastAuthHeader = req.headers.authorization;
     if (isChat) body = trimOldImages(body);
     if (isMessages && model) body = normalizeClaudeThinking(body, model);
     if ((isChat || isMessages || isResponses) && model) body = defaultStream(body);
@@ -2699,6 +2702,94 @@ function sendJson(res, status, text, headers) {
   send(res, status, type, text || `{"error":{"message":"upstream ${status}"}}`, headers);
 }
 
+// ---- key mutations ---------------------------------------------------------
+// One implementation for both POST /keys and the keysUpdate RPC, so the two can
+// never drift apart. Returns { ok: true } or { ok: false, status, error }; the
+// HTTP handler forwards `status`, the RPC method throws with `error`.
+function applyKeysUpdate(body) {
+  if (Array.isArray(body.keys)) {
+    replaceArray(keyPool, [...new Set(body.keys.map((k) => String(k).trim()).filter(Boolean))].slice(0, MAX_KEYS));
+  } else if (Number.isInteger(body.set) && typeof body.key === "string" && body.key.trim()) {
+    // Address one slot directly, which is what the panel's Key 1 / Key 2
+    // fields use.
+    const n = body.set;
+    if (n < 1 || n > MAX_KEYS) return { ok: false, status: 400, error: `slot must be 1..${MAX_KEYS}` };
+    const k = body.key.trim();
+    while (keyPool.length < n) keyPool.push("");
+    keyPool[n - 1] = k;
+    replaceArray(keyPool, keyPool.filter(Boolean).slice(0, MAX_KEYS));
+  } else if (body.pin && typeof body.pin.session === "string" && Number.isInteger(body.pin.key)) {
+    const slot = body.pin.key;
+    if (slot < 1 || slot > keyPool.length) {
+      return { ok: false, status: 400, error: `no key ${slot}; ${keyPool.length} configured` };
+    }
+    sessionKeyPins.set(body.pin.session, slot);
+    const a = sessionActivity.get(body.pin.session);
+    if (a) a.slots = []; // reset: the old slots were on a different key's limiter
+    log(`pinned session ${body.pin.session} to key ${slot}`);
+  } else if (typeof body.unpin === "string") {
+    sessionKeyPins.delete(body.unpin);
+    log(`unpinned session ${body.unpin}`);
+  } else if (typeof body.add === "string" && body.add.trim()) {
+    const k = body.add.trim();
+    if (keyPool.includes(k)) return { ok: false, status: 409, error: "key already configured" };
+    if (keyPool.length >= MAX_KEYS) return { ok: false, status: 409, error: `at most ${MAX_KEYS} keys` };
+    keyPool.push(k);
+  } else if (Number.isInteger(body.remove) && body.remove >= 1) {
+    if (body.remove <= keyPool.length) {
+      keyPool.splice(body.remove - 1, 1);
+      remapPinsAfterRemoval(body.remove);
+    }
+  } else {
+    return { ok: false, status: 400, error: 'send {"keys":[...]}, {"add":"<key>"} or {"remove":<index>}' };
+  }
+
+  saveKeys();
+  log(`keys updated: ${keyPool.length} configured (${keyPool.map(maskKey).join(", ") || "none"})`);
+  return { ok: true };
+}
+
+// ---- RPC (OpenCode plugin) -------------------------------------------------
+// The Desktop panel reads these over its own server connection instead of a raw
+// fetch to 127.0.0.1, so it keeps working when the panel and the proxy are on
+// different machines. Deliberately absent: key reveal, which stays HTTP-only and
+// loopback-restricted.
+const obj = { type: "object", additionalProperties: true };
+
+export const ProxyRpc = {
+  id: "prism.panel",
+  events: {},
+  methods: {
+    usage: { input: obj, output: obj },
+    status: { input: obj, output: obj },
+    keysList: { input: obj, output: obj },
+    keysUpdate: {
+      input: obj,
+      output: obj,
+      errors: {
+        rejected: {
+          type: "object",
+          properties: { status: { type: "number" }, error: { type: "string" } },
+          required: ["status", "error"],
+          additionalProperties: false,
+        },
+      },
+    },
+    ping: { input: obj, output: obj },
+  },
+};
+
+async function runPing(config) {
+  const requested = Array.isArray(config?.models) ? config.models.filter((m) => typeof m === "string" && m) : null;
+  const models = requested && requested.length
+    ? [...new Set(requested)]
+    : (process.env.PRISM_PROXY_PING_MODELS || PING_MODELS_DEFAULT.join(","))
+      .split(",").map((s) => s.trim()).filter(Boolean);
+  const auth = authState.lastAuthHeader || null;
+  const results = await pingModels(models, auth);
+  return { updated: Date.now(), prompt: PING_PROMPT, results };
+}
+
 // ---- server ----------------------------------------------------------------
 
 async function startServer(port, mode) {
@@ -2853,10 +2944,77 @@ async function hotReload() {
 }
 
 export default {
-  id: "prism-proxy",
+  id: "prism",
   async setup(ctx) {
-    startServer(Number(process.env.PRISM_PROXY_PORT) || PORT_DEFAULT, "plugin")
-      .catch((e) => log(`startServer failed: ${e?.stack || e}`));
+    // Registered before startServer's singleton check: the listener is reused
+    // across reloads, so setup() returns early there, but the RPC surface must
+    // still exist on every load. OpenCode disposes the previous registration -
+    // meaning ctx.rpc.register runs fresh on EVERY reload, unconditionally,
+    // unlike startServer() which early-returns once the real listener exists.
+    // A later reload's usageReport/keysReport/etc here are closures bound to
+    // THAT reload's own usage/keyPool/etc, which real traffic never touches,
+    // since the real listener (and the real state it accumulates into) belongs
+    // to whichever instance won startServer()'s singleton check, by then long
+    // in the past. Confirmed live: this is why the panel always saw zeros
+    // through RPC even after fixing the handlers to be async and persisting
+    // state behind globalThis - the registered closures themselves were from
+    // the wrong instance, not just reading from the wrong state. Delegating
+    // through globalThis.__prismReporters, set once by whichever instance
+    // call this first, keeps every later reload's RPC calls routed to the
+    // original instance's real functions (and therefore its real state)
+    // instead of a disconnected, always-empty reload-local copy.
+    // OpenCode's RPC output validator rejects `undefined` values inside nested
+    // objects with `rpc.invalid_output: Expected JSON value` (HTTP 500), unlike
+    // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
+    // through JSON keeps the RPC responses strictly identical to the HTTP ones.
+    const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
+    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing });
+    try {
+      if (ctx?.rpc?.register) {
+        await ctx.rpc.register(ProxyRpc, {
+          // The dispatcher always awaits the handler's return value (t(a).then(...)),
+          // so a handler that returns a plain object instead of a Promise fails with
+          // "t(a).then is not a function" — async here isn't optional.
+          usage: async () => jsonSafe(reporters.usageReport()),
+          status: async () => jsonSafe(reporters.statusReport()),
+          keysList: async () => {
+            try { return jsonSafe(reporters.keysReport()); }
+            catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }
+          },
+          keysUpdate: async (input, context) => {
+            const result = reporters.applyKeysUpdate(input || {});
+            if (!result.ok) {
+              // Declared error, so the panel receives { status, error } instead
+              // of an opaque transport failure.
+              const rejected = context?.error?.("rejected", result.error, { status: result.status, error: result.error });
+              if (rejected) throw rejected;
+              throw new Error(result.error);
+            }
+            return jsonSafe(reporters.keysReport());
+          },
+          ping: async (input) => jsonSafe(await reporters.runPing(input || {})),
+        });
+      }
+    } catch (e) {
+      log(`could not register the RPC surface: ${e?.stack || e}`);
+    }
+    // One package, two installs: the machine that serves Prism requests (home)
+    // sets `proxy: true`; a machine that only hosts the Desktop panel sets
+    // `proxy: false` so a second limiter and listener never start there.
+    const proxyEnabled = ctx?.options?.proxy !== false;
+    if (proxyEnabled) {
+      startServer(Number(process.env.PRISM_PROXY_PORT) || PORT_DEFAULT, "plugin")
+        .catch((e) => log(`startServer failed: ${e?.stack || e}`));
+    } else {
+      log("proxy listener disabled by the plugin's `proxy: false` option");
+    }
+
+    // Catalog sync, session scheduling and the model transform live in the same
+    // package and run in the same server, so one install covers both.
+    const disposeUsage = await usagePlugin.setup(ctx);
+    return () => {
+      try { disposeUsage?.(); } catch {}
+    };
   },
 };
 
