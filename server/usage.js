@@ -124,7 +124,8 @@ const rootChat = new Map([
   ...["claude-opus-4-5", "claude-sonnet-4-6", "claude-sonnet-5"].map(id => [id, MESSAGES]),
   ...["deepseek-v4-flash", "deepseek-v4-pro", "Kimi-K2.6", "Kimi-K2.7-Code", "grok-4.7"].map(id => [id, CHAT]),
   ...["fas/deepseek-v4.1-flash-1017", "fas/glm-5.2", "fas/glm-5.3-flash", "fas/qwen-3.8-27b-uncensored",
-    "prism/auto", "prism/auto-human", "prism/auto-jb", "prism/caveman"].map(id => [id, CHAT]),
+    "prism/auto", "prism/auto-human", "prism/caveman"].map(id => [id, CHAT]),
+  ["prism/auto-jb", MESSAGES],
 ]);
 
 function chatCatalog(entries) {
@@ -132,6 +133,8 @@ function chatCatalog(entries) {
   const ids = new Set();
   for (const entry of entries) {
     const id = entry?.id;
+    // "/" is allowed so upstream-native ids like "prism/auto-jb" (a root-alias
+    // router model, routed by index.js's ROOT_MODELS) pass through unmangled.
     if (typeof id !== "string" || !/^[\w][\w./-]*$/.test(id) || entry.lifecycle_status === "deprecated") continue;
     if (entry.status && entry.status !== "succeeded") continue;
     if (entry.deprecation?.inference && entry.deprecation.inference <= Date.now() / 1000) continue;

@@ -94,7 +94,7 @@ const ROOT_MODELS = new Map([
   ["fas/deepseek-v4.1-flash-1017", "/chat/completions"], ["fas/glm-5.2", "/chat/completions"],
   ["fas/glm-5.3-flash", "/chat/completions"], ["fas/qwen-3.8-27b-uncensored", "/chat/completions"],
   ["prism/auto", "/chat/completions"], ["prism/auto-human", "/chat/completions"],
-  ["prism/auto-jb", "/chat/completions"], ["prism/caveman", "/chat/completions"],
+  ["prism/caveman", "/chat/completions"],
   ["gpt-6.1-terra", "/responses"], ["gpt-6-sol", "/responses"], ["gpt-6-luna", "/responses"],
   ["gpt-6-astra", "/responses"],
   ["blind/gpt-6.2-sol", "/responses"],
@@ -102,6 +102,12 @@ const ROOT_MODELS = new Map([
   ["blind/claude-opus-5-5", "/chat/completions"],
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
   ["z/glm-5.3-flash", "/chat/completions"], ["z/glm-5.4", "/chat/completions"],
+  // Confirmed live (2026-11-30): only reachable at the bare root path (not
+  // /doway/v1 - that family 401s with an Azure-APIM-style "invalid
+  // subscription key" message for this id). Root /v1/models lists it as
+  // "prism/auto-jb"; the Anthropic Messages shape (/messages) returns a
+  // genuine signed response, so that is its native endpoint.
+  ["prism/auto-jb", "/messages"],
 ]);
 // Models the panel's "Ping models" button checks when the request names none.
 // Root chat models are the ones the gateway still lists; a Doway model can be
