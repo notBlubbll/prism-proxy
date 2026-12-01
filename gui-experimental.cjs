@@ -279,6 +279,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const icons = gwOpts.icons || {};
   const dialogs = gwOpts.dialogs || null;
   const toasts = gwOpts.toasts || null;
+  const screen = gwOpts.screen || null;
   const [activeGw, setActiveGw] = createSignal(initialGwId);
   const currentGwId = () => activeGw();
   const isPrimaryGw = () => {
@@ -305,6 +306,22 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   const sessionId = () => {
     try { return typeof getSessionId === "function" ? getSessionId() : null; } catch { return null; }
   };
+  // Lets a click on any model (used or unused) switch the routed session to
+  // it, the same way the model picker does. The provider id matches how
+  // ctx.provider.transform registers this gateway: "prism" for the primary
+  // gateway, the gateway's own id for everything else.
+  function setSessionModel(modelId) {
+    const providerID = isPrimaryGw() ? "prism" : (currentGwId() || "prism");
+    const composer = (() => { try { return screen?.current?.()?.composer; } catch { return null; } })();
+    if (!composer) {
+      toasts?.show?.({ title: "No active session to switch", variant: "error" });
+      return;
+    }
+    const ok = composer.setModel({ providerID, modelID: modelId });
+    toasts?.show?.(ok
+      ? { title: `Switched this session to ${displayModel(modelId)}`, variant: "success" }
+      : { title: `${displayModel(modelId)} isn't available right now`, variant: "error" });
+  }
   const infoOf = (id) => {
     try { return getSessionInfo?.(id); } catch { return null; }
   };
@@ -354,6 +371,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       .prism-usage-panel .prism-title-toggle { display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:start; font:inherit; color:inherit; border:0; background:transparent; padding:3px 0; cursor:pointer; }
       .prism-title-toggle::before { content:'›'; display:inline-block; margin-inline-end:6px; color:var(--v2-text-text-muted); }
       .prism-title-toggle[aria-expanded=true]::before { transform:rotate(90deg); }
+      .prism-model-switch { font:inherit; color:inherit; background:transparent; border:0; padding:0; margin:0; cursor:pointer; text-align:inherit; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .prism-model-switch:hover, .prism-model-switch:focus-visible { text-decoration:underline; color:var(--v2-border-border-focus); }
       .prism-session-row > [data-metric] { display:none; }
       .prism-session-row[data-expanded] > [data-metric] { display:block; grid-column:1/-1; text-align:start !important; max-width:none !important; white-space:normal !important; overflow-wrap:anywhere; }
       .prism-session-row [data-metric]::before { content:attr(data-metric) ': '; color:var(--v2-text-text-muted); }
@@ -1577,10 +1596,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     lastList = signature;
     unusedList.replaceChildren(...matches.map(id => {
       const item = document.createElement("li");
-      const name = document.createElement("span");
-      name.className = "prism-unused-name";
-      name.textContent = id;
-      name.title = id;
+      const name = modelSwitchButton(id, id, id);
+      name.classList.add("prism-unused-name");
       const count = document.createElement("span");
       count.style.cssText = "white-space:nowrap;color:var(--v2-text-text-muted)";
       count.textContent = "0 requests";
@@ -2305,33 +2322,43 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // model -> { count, from[] } for overflow traffic in flight (from /status).
   let overflowActive = cacheForActive().overflowActive;
 
+  // A model name rendered as a button: click it to switch the routed session
+  // to that model, the same way the model picker does. Keeps the surrounding
+  // cell's own text styling (color, ellipsis) by inheriting font and color.
+  function modelSwitchButton(labelText, modelId, titleText) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "prism-model-switch";
+    btn.textContent = labelText;
+    btn.title = `${titleText}\nClick to use this model in the current session.`;
+    btn.onclick = (e) => { e.stopPropagation(); setSessionModel(modelId); };
+    return btn;
+  }
+
   function slotCell(el, name) {
     const s = slots[name];
-    if (!s || !s.max) return el;
-    const used = Math.min(s.used || 0, s.max);
-    const width = Math.max(2, String(s.max).length);
-    const pad = (n) => String(n).padStart(width, "0");
-
-    const tag = document.createElement("span");
-    tag.textContent = `[${pad(used)}/${pad(s.max)}] `;
-    tag.style.cssText = used >= s.max
-      ? "color:var(--v2-text-text-base);font-weight:var(--font-weight-bold,670);font-variant-numeric:tabular-nums"
-      : "color:var(--v2-text-text-faint);font-variant-numeric:tabular-nums";
-    tag.title = `${used} of ${s.max} requests in the window` +
-      (s.tokenMax ? ` · ${fmt(s.tokensUsed || 0)} of ${fmt(s.tokenMax)} tokens (${(((s.tokensUsed || 0) / s.tokenMax) * 100).toFixed(1)}%)` : "");
-
     // `*` while this model is serving requests that overflowed from another one.
     const spill = overflowActive[name];
-    const label = document.createElement("span");
-    label.textContent = displayModel(name) + (spill ? ` *${spill.count}` : "");
-    label.title = name; // the API id on hover
+    let labelTitle = name; // the API id on hover
     if (spill) {
-      label.title = `${spill.count} of the used slots in the last minute came from ${spill.from.join(", ")} overflowing here` +
+      labelTitle = `${spill.count} of the used slots in the last minute came from ${spill.from.join(", ")} overflowing here` +
         (spill.inFlight ? ` (${spill.inFlight} still running)` : "");
     }
-
+    const label = modelSwitchButton(displayModel(name) + (spill ? ` *${spill.count}` : ""), name, labelTitle);
     el.textContent = "";
-    el.appendChild(tag);
+    if (s && s.max) {
+      const used = Math.min(s.used || 0, s.max);
+      const width = Math.max(2, String(s.max).length);
+      const pad = (n) => String(n).padStart(width, "0");
+      const tag = document.createElement("span");
+      tag.textContent = `[${pad(used)}/${pad(s.max)}] `;
+      tag.style.cssText = used >= s.max
+        ? "color:var(--v2-text-text-base);font-weight:var(--font-weight-bold,670);font-variant-numeric:tabular-nums"
+        : "color:var(--v2-text-text-faint);font-variant-numeric:tabular-nums";
+      tag.title = `${used} of ${s.max} requests in the window` +
+        (s.tokenMax ? ` · ${fmt(s.tokensUsed || 0)} of ${fmt(s.tokenMax)} tokens (${(((s.tokensUsed || 0) / s.tokenMax) * 100).toFixed(1)}%)` : "");
+      el.appendChild(tag);
+    }
     el.appendChild(label);
     return el;
   }
@@ -2811,7 +2838,7 @@ module.exports = {
             const s = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null;
             const info = s && s.server && s.server.data && s.server.data.session && s.server.data.session.get(id);
             return info;
-          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary, icons: ctx.icons, dialogs: ctx.dialogs, toasts: ctx.toasts });
+          }, () => ctx.client.rpc(catalogRpc).sync({}), control, panel, { gatewayId: gwId, isPrimary, icons: ctx.icons, dialogs: ctx.dialogs, toasts: ctx.toasts, screen: ctx.screen });
         },
       });
 
