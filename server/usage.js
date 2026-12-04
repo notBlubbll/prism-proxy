@@ -171,7 +171,9 @@ const schedulingRpc = { id: "prism.scheduling", events: {}, methods: {
 // pair, e.g. Opus "4.5") does not — only the latter has evidence of needing the
 // classic style, and we have none that the bare-major form also does.
 function isAdaptiveThinkingId(id) {
-  return /-\d+$/.test(id) && !/-\d+-\d+$/.test(id);
+  // Bare major (e.g., claude-sonnet-5) and sonnet major-minor (e.g., claude-sonnet-4-6)
+  // both support adaptive thinking. Opus major-minor (e.g., claude-opus-4-5) does not.
+  return /-\d+$/.test(id) && (!/-\d+-\d+$/.test(id) || /-sonnet-\d+-\d+$/.test(id));
 }
 const ADAPTIVE_THINKING_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -184,6 +186,15 @@ function applyKimiReasoning(model) {
   model.capabilities = { ...model.capabilities, reasoning: { supported: true, effort: KIMI_REASONING_EFFORTS } };
   // Variants let OpenCode show "none", "low", "medium", "high", "max" options in the model picker
   model.variants = KIMI_REASONING_EFFORTS.map(effort => ({ id: effort, settings: { reasoningEffort: effort } }));
+}
+
+// DeepSeek v4 models support reasoning via reasoning_effort and return reasoning_content.
+const DEEPSEEK_REASONING_MODELS = /^deepseek-v4-/;
+const DEEPSEEK_REASONING_EFFORTS = ["none", "low", "high", "max"];
+
+function applyDeepseekReasoning(model) {
+  model.capabilities = { ...model.capabilities, reasoning: { supported: true, effort: DEEPSEEK_REASONING_EFFORTS } };
+  model.variants = DEEPSEEK_REASONING_EFFORTS.map(effort => ({ id: effort, settings: { reasoningEffort: effort } }));
 }
 
 // display defaults to "omitted" on these models, which returns thinking blocks with
@@ -441,11 +452,13 @@ export default {
         const adapter = rootChat.get(id) || (/^gpt-[56](?:[.-]|$)/.test(id) ? RESPONSES : CHAT);
         const adaptive = adapter === MESSAGES && isAdaptiveThinkingId(id);
         const kimiReasoning = KIMI_REASONING_MODELS.test(id);
+        const deepseekReasoning = DEEPSEEK_REASONING_MODELS.test(id);
         if (editor.get("prism", id)) {
           // Keep user settings, including disabled entries, but repair the adaptive
           // shape a bare-major Claude model needs to accept an effort field.
           if (adaptive) editor.update("prism", id, applyAdaptiveThinking);
           if (kimiReasoning) editor.update("prism", id, applyKimiReasoning);
+          if (deepseekReasoning) editor.update("prism", id, applyDeepseekReasoning);
           continue;
         }
         const template = editor.provider.get(adapter === MESSAGES ? "anthropic" : "openai")?.models.get(id);
@@ -460,6 +473,7 @@ export default {
           if (adapter === RESPONSES) model.settings = { ...model.settings, reasoningSummary: "detailed" };
           if (adaptive) applyAdaptiveThinking(model);
           if (kimiReasoning) applyKimiReasoning(model);
+          if (deepseekReasoning) applyDeepseekReasoning(model);
         });
       }
     });
