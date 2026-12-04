@@ -252,7 +252,7 @@ class Odometer {
         // Force layout so the transition triggers on the next frame
         digitEl.offsetHeight;
         const targetDigit = Number(ch);
-        track.style.transform = `translateY(-${targetDigit * 1.25}em)`;
+        track.style.transform = `translateY(-${targetDigit * 1.2}em)`;
       } else {
         const staticEl = document.createElement("span");
         staticEl.className = "prism-odometer-static";
@@ -486,11 +486,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel [data-component=text-input-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
     .prism-usage-panel [data-component=select-v2] { width:auto !important; min-width:92px; max-width:160px; }
     /* ---- odometer ---------------------------------------------------------- */
-    .prism-odometer { display:inline-flex; align-items:baseline; font-variant-numeric:tabular-nums; white-space:nowrap; line-height:1; }
-    .prism-odometer-digit { display:inline-block; width:0.62em; height:1.25em; overflow:hidden; vertical-align:bottom; position:relative; }
+    .prism-odometer { display:inline-flex; align-items:center; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .prism-odometer-digit { display:inline-block; width:0.62em; height:1.2em; overflow:hidden; vertical-align:middle; position:relative; }
     .prism-odometer-track { display:block; position:absolute; left:0; top:0; transition:transform 0.35s cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-    .prism-odometer-track span { display:block; height:1.25em; line-height:1.25em; text-align:center; }
-    .prism-odometer-static { display:inline-block; }
+    .prism-odometer-track span { display:block; height:1.2em; line-height:1.2em; text-align:center; }
+    .prism-odometer-static { display:inline-block; vertical-align:middle; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
