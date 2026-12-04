@@ -81,14 +81,7 @@
                     "name": "Kimi K2.6",
                     "package": "@opencode/ai/providers/openai-compatible",
                     "cost": { "input": 0.95, "output": 4, "cache": { "read": 0.16 } },
-                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "max"] } },
-                    "variants": [
-                        { "id": "none", "settings": { "reasoningEffort": "none" } },
-                        { "id": "low", "settings": { "reasoningEffort": "low" } },
-                        { "id": "medium", "settings": { "reasoningEffort": "medium" } },
-                        { "id": "high", "settings": { "reasoningEffort": "high" } },
-                        { "id": "max", "settings": { "reasoningEffort": "max" } }
-                    ],
+                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true } },
                     "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
                     "limit": { "context": 262144, "output": 65536 }
                 },
@@ -96,14 +89,7 @@
                     "name": "Kimi K2.7 Code",
                     "package": "@opencode/ai/providers/openai-compatible",
                     "cost": { "input": 0.95, "output": 4, "cache": { "read": 0.19 } },
-                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true, "effort": ["none", "low", "medium", "high", "max"] } },
-                    "variants": [
-                        { "id": "none", "settings": { "reasoningEffort": "none" } },
-                        { "id": "low", "settings": { "reasoningEffort": "low" } },
-                        { "id": "medium", "settings": { "reasoningEffort": "medium" } },
-                        { "id": "high", "settings": { "reasoningEffort": "high" } },
-                        { "id": "max", "settings": { "reasoningEffort": "max" } }
-                    ],
+                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true } },
                     "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
                     "limit": { "context": 262144, "output": 262144 }
                 },
