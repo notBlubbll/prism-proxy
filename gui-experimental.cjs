@@ -202,6 +202,68 @@ function money(n) {
   return "$" + v.toFixed(2);
 }
 
+// ---- odometer component ----------------------------------------------------
+// Per-digit rolling animation for numbers. Accepts formatted strings like
+// "4.7M", "$9.12", "373" — digits roll like a slot machine; non-digit
+// characters (., $, k, M, B, etc) appear instantly as static text.
+class Odometer {
+  constructor() {
+    this.el = document.createElement("span");
+    this.el.className = "prism-odometer";
+    this._value = "";
+    this._digits = [];
+  }
+
+  // Set the displayed value. If it's different from the current value,
+  // digits animate by rolling the track. New digits slide in from below;
+  // removed digits slide out upward.
+  setValue(text) {
+    const next = String(text ?? "");
+    if (next === this._value) return;
+    const prev = this._value;
+    this._value = next;
+
+    const prevChars = prev.split("");
+    const nextChars = next.split("");
+
+    // Simple diff: we rebuild the whole element. For a smoother transition
+    // we could do character-level diffing, but for numbers that change
+    // every few seconds a full rebuild with transition is clean enough.
+    this.el.textContent = "";
+    this._digits = [];
+
+    for (let i = 0; i < nextChars.length; i++) {
+      const ch = nextChars[i];
+      if (/\d/.test(ch)) {
+        const digitEl = document.createElement("span");
+        digitEl.className = "prism-odometer-digit";
+        const track = document.createElement("span");
+        track.className = "prism-odometer-track";
+        // Build the strip 0-9 for rolling
+        for (let d = 0; d <= 9; d++) {
+          const s = document.createElement("span");
+          s.textContent = String(d);
+          track.appendChild(s);
+        }
+        digitEl.appendChild(track);
+        this.el.appendChild(digitEl);
+        this._digits.push({ el: digitEl, track, ch });
+
+        // Force layout so the transition triggers on the next frame
+        digitEl.offsetHeight;
+        const targetDigit = Number(ch);
+        track.style.transform = `translateY(-${targetDigit * 1.25}em)`;
+      } else {
+        const staticEl = document.createElement("span");
+        staticEl.className = "prism-odometer-static";
+        staticEl.textContent = ch;
+        this.el.appendChild(staticEl);
+        this._digits.push({ el: staticEl, static: true, ch });
+      }
+    }
+  }
+}
+
 const BORDER = "1px solid var(--v2-border-border-muted)";
 const PAUSE_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M4 3h2.5v10H4zm5.5 0H12v10H9.5z"/></svg>';
 const PLAY_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M5 3.3v9.4L12.4 8z"/></svg>';
@@ -423,6 +485,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-key-cell > * { width:100%; justify-content:center; }
     .prism-usage-panel [data-component=text-input-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
     .prism-usage-panel [data-component=select-v2] { width:auto !important; min-width:92px; max-width:160px; }
+    /* ---- odometer ---------------------------------------------------------- */
+    .prism-odometer { display:inline-flex; align-items:baseline; font-variant-numeric:tabular-nums; white-space:nowrap; line-height:1; }
+    .prism-odometer-digit { display:inline-block; width:0.62em; height:1.25em; overflow:hidden; vertical-align:bottom; position:relative; }
+    .prism-odometer-track { display:block; position:absolute; left:0; top:0; transition:transform 0.35s cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+    .prism-odometer-track span { display:block; height:1.25em; line-height:1.25em; text-align:center; }
+    .prism-odometer-static { display:inline-block; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -569,6 +637,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const [rpmVal, setRpmVal] = createSignal(isEdit && existing.limits?.rpm ? formatSpacedInt(existing.limits.rpm) : "");
     const [tpmVal, setTpmVal] = createSignal(isEdit && existing.limits?.tpm ? formatSpacedInt(existing.limits.tpm) : "");
     const [tpdVal, setTpdVal] = createSignal(isEdit && existing.limits?.tokensPerDay ? formatSpacedInt(existing.limits.tokensPerDay) : "");
+    const [styleOverrideEnabled, setStyleOverrideEnabled] = createSignal(isEdit ? Boolean(existing.styleOverride) : false);
+    const [styleOverrideText, setStyleOverrideText] = createSignal(
+      isEdit && existing.styleOverride && existing.styleOverride !== "__default__" ? existing.styleOverride : ""
+    );
+    const [dynamicLimitsEnabled, setDynamicLimitsEnabled] = createSignal(isEdit ? Boolean(existing.dynamicLimits) : false);
+    const [compactionModelVal, setCompactionModelVal] = createSignal(isEdit && existing.compactionModel ? existing.compactionModel : "");
     const [modelsText, setModelsText] = createSignal(isEdit && Array.isArray(existing.modelList) ? existing.modelList.join("\n") : "");
     const [discovered, setDiscovered] = createSignal([]);
     const [discoveredMeta, setDiscoveredMeta] = createSignal(
@@ -697,6 +771,68 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       limHint.textContent = "Supports shorthand (500k, 10m, 1b) and spaces · leave blank to disable.";
       limSection.append(limGrid, limHint);
       form.appendChild(limSection);
+
+      // Fasfas-style gateway options
+      const fasfasSection = document.createElement("div");
+      fasfasSection.className = "prism-dlg-section";
+      const fasfasTitle = document.createElement("div");
+      fasfasTitle.className = "prism-dlg-label";
+      fasfasTitle.textContent = "Gateway options";
+      fasfasSection.appendChild(fasfasTitle);
+
+      const soRow = document.createElement("div");
+      soRow.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-top:6px";
+      const soLbl = document.createElement("label");
+      soLbl.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:var(--font-weight-medium,530)";
+      const soCb = document.createElement("input");
+      soCb.type = "checkbox";
+      createEffect(() => { soCb.checked = styleOverrideEnabled(); });
+      soCb.onchange = () => setStyleOverrideEnabled(soCb.checked);
+      soLbl.append(soCb, document.createTextNode("Style override (disable upstream-injected system prompts)"));
+      soRow.appendChild(soLbl);
+      createEffect(() => {
+        if (styleOverrideEnabled()) {
+          if (!soRow.querySelector(".so-custom")) {
+            const custom = makeDialogInput({
+              label: "Custom override text (leave blank for default)",
+              placeholder: "Optional custom override message",
+              value: styleOverrideText,
+              setValue: setStyleOverrideText,
+            });
+            custom.classList.add("so-custom");
+            custom.style.marginTop = "4px";
+            soRow.appendChild(custom);
+          }
+        } else {
+          const custom = soRow.querySelector(".so-custom");
+          if (custom) custom.remove();
+        }
+      });
+      fasfasSection.appendChild(soRow);
+
+      const dlRow = document.createElement("div");
+      dlRow.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:8px";
+      const dlLbl = document.createElement("label");
+      dlLbl.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;font-weight:var(--font-weight-medium,530)";
+      const dlCb = document.createElement("input");
+      dlCb.type = "checkbox";
+      createEffect(() => { dlCb.checked = dynamicLimitsEnabled(); });
+      dlCb.onchange = () => setDynamicLimitsEnabled(dlCb.checked);
+      dlLbl.append(dlCb, document.createTextNode("Dynamic limits (fetch /v1/limits from gateway periodically)"));
+      dlRow.appendChild(dlLbl);
+      fasfasSection.appendChild(dlRow);
+
+      const cmRow = document.createElement("div");
+      cmRow.style.cssText = "margin-top:8px";
+      cmRow.appendChild(makeFieldBlock("Compaction fallback model", makeDialogInput({
+        label: "Compaction model",
+        placeholder: "e.g. gpt-6.2-sol (leave blank for global default)",
+        value: compactionModelVal,
+        setValue: setCompactionModelVal,
+      }), "Model to use when compaction requests are blocked by the upstream provider."));
+      fasfasSection.appendChild(cmRow);
+
+      form.appendChild(fasfasSection);
 
       // Models + live discovery
       const modSection = document.createElement("div");
@@ -995,6 +1131,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
               modelList: selectedModels,
               modelMeta: Object.keys(modelMeta).length ? modelMeta : undefined,
               models,
+              styleOverride: styleOverrideEnabled()
+                ? (styleOverrideText().trim() || true)
+                : undefined,
+              dynamicLimits: dynamicLimitsEnabled() ? true : undefined,
+              compactionModel: compactionModelVal().trim() || undefined,
             });
             if (Array.isArray(res?.gateways)) setKnownGateways(res.gateways);
             close();
@@ -1487,13 +1628,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const k = document.createElement("div");
     k.textContent = label;
     k.style.cssText = "font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--v2-text-text-muted)";
-    const v = document.createElement("div");
-    v.textContent = "—";
-    v.style.cssText = "font-size:16px;font-weight:var(--font-weight-bold,670);margin-top:3px;font-variant-numeric:tabular-nums;white-space:nowrap";
+    const odo = new Odometer();
+    odo.el.style.cssText = "font-size:16px;font-weight:var(--font-weight-bold,670);margin-top:3px;white-space:nowrap";
+    odo.setValue("—");
     card.appendChild(k);
-    card.appendChild(v);
+    card.appendChild(odo.el);
     cards.appendChild(card);
-    cardValues[key] = v;
+    cardValues[key] = odo;
   }
 
   // ---- table --------------------------------------------------------------
@@ -2397,6 +2538,16 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     return el;
   }
 
+  // Same as td() but wraps the value in an Odometer for animated digit roll.
+  function tdOdo(value, align, opts = {}) {
+    const el = td("", align, opts);
+    const odo = new Odometer();
+    odo.setValue(value);
+    el.appendChild(odo.el);
+    el._odometer = odo;
+    return el;
+  }
+
   function paint() {
     for (const [k, b] of Object.entries(buttons)) {
       b.setAttribute("aria-pressed", String(k === win));
@@ -2405,7 +2556,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     table.textContent = "";
     if (error || !data) { usedIds = null; showUnused(); }
     if (error) {
-      for (const v of Object.values(cardValues)) v.textContent = "—";
+      for (const v of Object.values(cardValues)) v.setValue("—");
       footer.textContent = "";
       const row = document.createElement("div");
       row.textContent = "proxy offline: " + error;
@@ -2414,7 +2565,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       return;
     }
     if (!data) {
-      for (const [k, v] of Object.entries(cardValues)) v.textContent = k === "requests" ? "…" : "—";
+      for (const [k, v] of Object.entries(cardValues)) v.setValue(k === "requests" ? "…" : "—");
       footer.textContent = "";
       return;
     }
@@ -2428,13 +2579,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       : (perKey ? perKey.total : { requests: 0, input: 0, output: 0, reasoning: 0, cached: 0, cost: 0 });
     if (!w) { usedIds = null; showUnused(); footer.textContent = "no data yet for " + win; return; }
 
-    cardValues.requests.textContent = String(w.requests);
+    cardValues.requests.setValue(String(w.requests));
     const inputs = inputBreakdown(w);
-    cardValues.input.textContent = fmt(inputs.uncached);
-    cardValues.cached.textContent = fmt(inputs.cached);
-    cardValues.input.parentElement.title = cardValues.cached.parentElement.title = inputs.title;
-    cardValues.output.textContent = fmt(w.output);
-    cardValues.cost.textContent = money(w.cost);
+    cardValues.input.setValue(fmt(inputs.uncached));
+    cardValues.cached.setValue(fmt(inputs.cached));
+    cardValues.input.el.parentElement.title = cardValues.cached.el.parentElement.title = inputs.title;
+    cardValues.output.setValue(fmt(w.output));
+    cardValues.cost.setValue(money(w.cost));
 
     const thead = document.createElement("thead");
     const hr = document.createElement("tr");
@@ -2457,16 +2608,16 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
            m.ttftMs || m.tpsN ? "" : null].filter(Boolean).join("\n")
         : name;
       tr.appendChild(slotCell(td(displayModel(name), "left", { model: true, title: priceTitle }), name));
-      tr.appendChild(td(String(m.requests), "right"));
+      tr.appendChild(tdOdo(String(m.requests), "right"));
       const modelInput = inputBreakdown(m);
-      tr.appendChild(td(fmt(modelInput.uncached), "right", { title: modelInput.title }));
-      tr.appendChild(td(fmt(modelInput.cached), "right", { title: modelInput.title }));
-      tr.appendChild(td(fmt(m.output), "right"));
-      tr.appendChild(td(fmt(m.reasoning), "right"));
+      tr.appendChild(tdOdo(fmt(modelInput.uncached), "right", { title: modelInput.title }));
+      tr.appendChild(tdOdo(fmt(modelInput.cached), "right", { title: modelInput.title }));
+      tr.appendChild(tdOdo(fmt(m.output), "right"));
+      tr.appendChild(tdOdo(fmt(m.reasoning), "right"));
       tr.appendChild(td(m.avgTps ? String(m.avgTps) : "—", "right", { muted: !m.avgTps, title: tpsTitle(m) }));
       tr.appendChild(td(secs(m.ttftMs), "right", { muted: !m.ttftMs, title: ttftTitle(m) }));
       tr.appendChild(td(secs(m.avgMs), "right", { muted: !m.avgMs }));
-      tr.appendChild(td(money(m.cost), "right"));
+      tr.appendChild(tdOdo(money(m.cost), "right"));
       body.appendChild(tr);
     }
     table.appendChild(body);
@@ -2477,15 +2628,15 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     tr.style.background = "var(--v2-background-bg-layer-01)";
     const sumReq = rows.reduce((n, [, m]) => n + (m.requests || 0), 0);
     tr.appendChild(td("Total", "left", { strong: true, last: true }));
-    tr.appendChild(td(String(sumReq), "right", { strong: true, last: true }));
-    tr.appendChild(td(fmt(inputs.uncached), "right", { strong: true, last: true, title: inputs.title }));
-    tr.appendChild(td(fmt(inputs.cached), "right", { strong: true, last: true, title: inputs.title }));
-    tr.appendChild(td(fmt(w.output), "right", { strong: true, last: true }));
-    tr.appendChild(td(fmt(w.reasoning), "right", { strong: true, last: true }));
+    tr.appendChild(tdOdo(String(sumReq), "right", { strong: true, last: true }));
+    tr.appendChild(tdOdo(fmt(inputs.uncached), "right", { strong: true, last: true, title: inputs.title }));
+    tr.appendChild(tdOdo(fmt(inputs.cached), "right", { strong: true, last: true, title: inputs.title }));
+    tr.appendChild(tdOdo(fmt(w.output), "right", { strong: true, last: true }));
+    tr.appendChild(tdOdo(fmt(w.reasoning), "right", { strong: true, last: true }));
     tr.appendChild(td(w.avgTps ? String(w.avgTps) : "—", "right", { strong: true, last: true, title: tpsTitle(w) }));
     tr.appendChild(td(secs(w.ttftMs), "right", { strong: true, last: true, title: ttftTitle(w) }));
     tr.appendChild(td(secs(w.avgMs), "right", { strong: true, last: true }));
-    tr.appendChild(td(money(w.cost), "right", { strong: true, last: true }));
+    tr.appendChild(tdOdo(money(w.cost), "right", { strong: true, last: true }));
     tfoot.appendChild(tr);
     if (rows.length > 1) table.appendChild(tfoot);
 

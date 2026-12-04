@@ -195,6 +195,25 @@ export function normalizeGateway(raw, index) {
     modelList = [...new Set(raw.modelList.map((m) => m.trim()).filter(Boolean))];
   }
   const modelMeta = normalizeModelMetaMap(raw.modelMeta, index);
+  // -- fasfas-inspired per-gateway options --
+  let styleOverride = null;
+  if (raw.styleOverride != null) {
+    if (typeof raw.styleOverride === "boolean") {
+      styleOverride = raw.styleOverride ? "__default__" : null;
+    } else if (typeof raw.styleOverride === "string" && raw.styleOverride.trim()) {
+      styleOverride = raw.styleOverride.trim();
+    } else {
+      fail(index, '"styleOverride" must be a boolean or a non-empty string');
+    }
+  }
+  let compactModel = null;
+  if (raw.compactionModel != null) {
+    if (typeof raw.compactionModel !== "string" || !raw.compactionModel.trim()) {
+      fail(index, '"compactionModel" must be a non-empty string (model id)');
+    }
+    compactModel = raw.compactionModel.trim();
+  }
+
   return {
     id: raw.id,
     label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : raw.id,
@@ -206,6 +225,9 @@ export function normalizeGateway(raw, index) {
     modelList,
     modelMeta,
     models: normalizeModels(raw.models, index),
+    styleOverride,
+    dynamicLimits: raw.dynamicLimits === true,
+    compactionModel: compactModel,
   };
 }
 
