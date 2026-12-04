@@ -12,94 +12,1154 @@
                 "chunkTimeout": 600000
             },
             "models": {
-                "claude-opus-4-5": {
-                    "name": "Claude Opus 4.5",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
-                    "cost": { "input": 5, "output": 25, "cache": { "read": 0.5, "write": 6.25 } },
-                    "capabilities": {
-                        "tools": true, "input": ["text", "image", "pdf"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["low", "medium", "high"] }
-                    },
-                    "limit": { "context": 200000, "output": 64000 }
-                },
-                "claude-sonnet-4-6": {
-                    "name": "Claude Sonnet 4.6",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
-                    "cost": { "input": 3, "output": 15, "cache": { "read": 0.3, "write": 3.75 } },
-                    "capabilities": {
-                        "tools": true, "input": ["text", "image", "pdf"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["low", "medium", "high", "max"] }
-                    },
-                    "limit": { "context": 1000000, "output": 128000 }
-                },
-                "claude-sonnet-5": {
-                    "name": "Claude Sonnet 5",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
-                    "cost": { "input": 2, "output": 10, "cache": { "read": 0.2, "write": 2.5 } },
-                    "capabilities": {
-                        "tools": true, "input": ["text", "image", "pdf"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
-                    },
-                    "limit": { "context": 1000000, "output": 128000 }
-                },
-                "deepseek-v4-flash": {
-                    "name": "DeepSeek V4 Flash",
-                    "package": "@opencode/ai/providers/openai-compatible",
-                    "cost": { "input": 0.14, "output": 0.28, "cache": { "read": 0.028 } },
-                    "capabilities": {
-                        "tools": true, "input": ["text"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["low", "high", "max"] }
-                    },
-                    "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
-                    "limit": { "context": 1000000, "output": 384000 }
-                },
-                "deepseek-v4-pro": {
-                    "name": "DeepSeek V4 Pro",
-                    "package": "@opencode/ai/providers/openai-compatible",
-                    "cost": { "input": 1.74, "output": 3.48, "cache": { "read": 0.145 } },
-                    "capabilities": {
-                        "tools": true, "input": ["text"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["high", "max"] }
-                    },
-                    "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
-                    "limit": { "context": 1000000, "output": 384000 }
-                },
-                "grok-4.7": {
-                    "name": "Grok 4.7",
-                    "package": "@opencode/ai/providers/openai-compatible",
-                    "cost": [
-                        { "input": 2, "output": 6, "cache": { "read": 0.5 } },
-                        { "tier": { "type": "context", "size": 200000 }, "input": 4, "output": 12, "cache": { "read": 1 } }
-                    ],
-                    "capabilities": {
-                        "tools": true, "input": ["text", "image"], "output": ["text"],
-                        "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh"] }
-                    },
-                    "limit": { "context": 500000, "output": 500000 }
-                },
                 "Kimi-K2.6": {
                     "name": "Kimi K2.6",
                     "package": "@opencode/ai/providers/openai-compatible",
-                    "cost": { "input": 0.95, "output": 4, "cache": { "read": 0.16 } },
-                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true } },
-                    "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
-                    "limit": { "context": 262144, "output": 65536 }
+                    "cost": {
+                        "input": 0.95,
+                        "output": 4,
+                        "cache": {
+                            "read": 0.16
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "limit": {
+                        "context": 262144,
+                        "output": 262144
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
                 },
                 "Kimi-K2.7-Code": {
                     "name": "Kimi K2.7 Code",
                     "package": "@opencode/ai/providers/openai-compatible",
-                    "cost": { "input": 0.95, "output": 4, "cache": { "read": 0.19 } },
-                    "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"], "reasoning": { "supported": true } },
-                    "compatibility": { "reasoningField": "reasoning_content", "maxTokensField": "max_tokens" },
-                    "limit": { "context": 262144, "output": 262144 }
+                    "cost": {
+                        "input": 0.95,
+                        "output": 4,
+                        "cache": {
+                            "read": 0.19
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "limit": {
+                        "context": 262144,
+                        "output": 262144
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "claude-opus-4-5": {
+                    "name": "Claude Opus 4.5 (latest)",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "cost": {
+                        "input": 5,
+                        "output": 25,
+                        "cache": {
+                            "read": 0.5,
+                            "write": 6.25
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 200000,
+                        "output": 64000
+                    }
+                },
+                "claude-opus-5-5": {
+                    "name": "Claude Opus 5.5",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "cost": {
+                        "input": 4,
+                        "output": 20,
+                        "cache": {
+                            "read": 0.2,
+                            "write": 5
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 128000
+                    }
+                },
+                "claude-sonnet-4-6": {
+                    "name": "Claude Sonnet 4.6",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "cost": {
+                        "input": 3,
+                        "output": 15,
+                        "cache": {
+                            "read": 0.3,
+                            "write": 3.75
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 128000
+                    }
+                },
+                "claude-sonnet-5": {
+                    "name": "Claude Sonnet 5",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "cost": {
+                        "input": 2,
+                        "output": 10,
+                        "cache": {
+                            "read": 0.2,
+                            "write": 2.5
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 128000
+                    }
+                },
+                "crew/crewai-auto": {
+                    "name": "crew/crewai-auto",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "crew/crewai-opus-5-5": {
+                    "name": "crew/crewai-opus-5-5",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "deepseek-v4-flash": {
+                    "name": "DeepSeek V4 Flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 0.15,
+                        "output": 0.6,
+                        "cache": {
+                            "read": 0.003
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 393216
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "deepseek-v4-pro": {
+                    "name": "DeepSeek V4 Pro",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 0.66,
+                        "output": 1.98,
+                        "cache": {
+                            "read": 0.022
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 393216
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/amazon-ergo": {
+                    "name": "fas/amazon-ergo",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/claude-opus-5-5": {
+                    "name": "Claude Opus 5.5",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "cost": {
+                        "input": 4,
+                        "output": 20,
+                        "cache": {
+                            "read": 0.2,
+                            "write": 5
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 128000
+                    }
+                },
+                "fas/deepseek-v4.1-flash": {
+                    "name": "DeepSeek-V4.1-Flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 0.3,
+                        "output": 1.2,
+                        "cache": {
+                            "read": 0.006
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "none",
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 128000
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/dots-ocr": {
+                    "name": "fas/dots-ocr",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/flux-1-dev": {
+                    "name": "fas/flux-1-dev",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/gemini-3.5-flash-lite": {
+                    "name": "Gemini 3.5 Flash Lite",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 0.3,
+                        "output": 2.5,
+                        "cache": {
+                            "read": 0.03
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video",
+                            "audio",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "minimal",
+                                "low",
+                                "medium",
+                                "high"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 65536
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/gemini-4-hydrogen": {
+                    "name": "Gemini 4 Hydrogen",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.5,
+                        "output": 7.5,
+                        "cache": {
+                            "read": 0.075
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video",
+                            "audio",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 65536
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/gemma-4-26b-a4b": {
+                    "name": "fas/gemma-4-26b-a4b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/glm-5.2": {
+                    "name": "GLM-5.2",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.4,
+                        "output": 4.4,
+                        "cache": {
+                            "read": 0.26,
+                            "write": 0
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 131072
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/glm-5.3": {
+                    "name": "GLM-5.3",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.4,
+                        "output": 4.4,
+                        "cache": {
+                            "read": 0.26,
+                            "write": 0
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 131072
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/glm-5.3-flash": {
+                    "name": "GLM-5.3-Flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 0.15,
+                        "output": 0.5,
+                        "cache": {
+                            "read": 0.03,
+                            "write": 0
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 131072
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/glm-5.3-flash-uncensored": {
+                    "name": "fas/glm-5.3-flash-uncensored",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/hy4-flash": {
+                    "name": "fas/hy4-flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/kimi-k3": {
+                    "name": "Kimi K3",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 3,
+                        "output": 15,
+                        "cache": {
+                            "read": 0.3,
+                            "write": 3
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 1048576
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/kimi-k3.1-pro": {
+                    "name": "Kimi K3.1 Pro",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 2,
+                        "output": 10,
+                        "cache": {
+                            "read": 0.2,
+                            "write": 2
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 1048576
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/llama-3.3-70b": {
+                    "name": "fas/llama-3.3-70b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/llama-4-17b-16e": {
+                    "name": "fas/llama-4-17b-16e",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/mimo-v2.6-flash": {
+                    "name": "fas/mimo-v2.6-flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/minimax-m3.1-flash": {
+                    "name": "fas/minimax-m3.1-flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/mistral-small-3.1-24b": {
+                    "name": "fas/mistral-small-3.1-24b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/muse-spark-1.2": {
+                    "name": "Muse Spark 1.2",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.25,
+                        "output": 4.25,
+                        "cache": {
+                            "read": 0.15
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video",
+                            "pdf",
+                            "audio"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "minimal",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 131072
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/muse-spark-1.3": {
+                    "name": "Muse Spark 1.3",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.25,
+                        "output": 4.25,
+                        "cache": {
+                            "read": 0.15
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "video",
+                            "pdf",
+                            "audio"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "minimal",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 1048576,
+                        "output": 131072
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "fas/plamo-2-translate": {
+                    "name": "fas/plamo-2-translate",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen-3.8-27b": {
+                    "name": "fas/qwen-3.8-27b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen-3.8-27b-uncensored": {
+                    "name": "fas/qwen-3.8-27b-uncensored",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen-image-2512": {
+                    "name": "fas/qwen-image-2512",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen3-embedding-8b": {
+                    "name": "fas/qwen3-embedding-8b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen3-reranker-8b": {
+                    "name": "fas/qwen3-reranker-8b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/qwen3-tts-1.7b": {
+                    "name": "fas/qwen3-tts-1.7b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/stepfun-5": {
+                    "name": "fas/stepfun-5",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/stepfun-5-uncensored": {
+                    "name": "fas/stepfun-5-uncensored",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "fas/voxtral-small-24b": {
+                    "name": "fas/voxtral-small-24b",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
                 },
                 "gpt-image-2": {
-                    "name": "GPT Image 2",
-                    "type": "image",
+                    "name": "gpt-image-2",
                     "package": "@opencode/ai/providers/openai/images",
-                    "cost": { "input": 5, "output": 30, "cache": { "read": 1.25 } },
-                    "capabilities": { "tools": false, "input": ["text", "image"], "output": ["image"] },
-                    "limit": { "context": 0, "output": 0 }
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "image"
+                        ]
+                    },
+                    "limit": {
+                        "context": 0,
+                        "output": 0
+                    }
+                },
+                "grok-4.7": {
+                    "name": "Grok 4.7",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 2,
+                        "output": 6,
+                        "cache": {
+                            "read": 0.5
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high"
+                            ]
+                        }
+                    },
+                    "limit": {
+                        "context": 524288,
+                        "output": 500000
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "prism-hyperion": {
+                    "name": "prism-hyperion",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "prism/auto": {
+                    "name": "prism/auto",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "prism/auto-human": {
+                    "name": "prism/auto-human",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "prism/auto-jb": {
+                    "name": "prism/auto-jb",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "prism/caveman": {
+                    "name": "prism/caveman",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "uukelele-smoll": {
+                    "name": "uukelele-smoll",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": false,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
                 }
             }
         }
