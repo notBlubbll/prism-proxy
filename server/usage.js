@@ -175,6 +175,17 @@ function isAdaptiveThinkingId(id) {
 }
 const ADAPTIVE_THINKING_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
+// Kimi models (K2.6, K2.7-Code) support reasoning via reasoning_effort parameter
+// and return reasoning_content in responses.
+const KIMI_REASONING_MODELS = /^Kimi-K2\.[67]/;
+const KIMI_REASONING_EFFORTS = ["none", "low", "medium", "high", "max"];
+
+function applyKimiReasoning(model) {
+  model.capabilities = { ...model.capabilities, reasoning: { supported: true, effort: KIMI_REASONING_EFFORTS } };
+  // Variants let OpenCode show "none", "low", "medium", "high", "max" options in the model picker
+  model.variants = KIMI_REASONING_EFFORTS.map(effort => ({ id: effort, settings: { reasoningEffort: effort } }));
+}
+
 // display defaults to "omitted" on these models, which returns thinking blocks with
 // an empty `thinking` field (only the opaque `signature` is populated) even though
 // reasoning tokens are spent and billed. "summarized" is required to get back
@@ -429,10 +440,12 @@ export default {
       for (const id of ids) {
         const adapter = rootChat.get(id) || (/^gpt-[56](?:[.-]|$)/.test(id) ? RESPONSES : CHAT);
         const adaptive = adapter === MESSAGES && isAdaptiveThinkingId(id);
+        const kimiReasoning = KIMI_REASONING_MODELS.test(id);
         if (editor.get("prism", id)) {
           // Keep user settings, including disabled entries, but repair the adaptive
           // shape a bare-major Claude model needs to accept an effort field.
           if (adaptive) editor.update("prism", id, applyAdaptiveThinking);
+          if (kimiReasoning) editor.update("prism", id, applyKimiReasoning);
           continue;
         }
         const template = editor.provider.get(adapter === MESSAGES ? "anthropic" : "openai")?.models.get(id);
@@ -446,6 +459,7 @@ export default {
           }
           if (adapter === RESPONSES) model.settings = { ...model.settings, reasoningSummary: "detailed" };
           if (adaptive) applyAdaptiveThinking(model);
+          if (kimiReasoning) applyKimiReasoning(model);
         });
       }
     });
