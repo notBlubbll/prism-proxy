@@ -1160,6 +1160,118 @@
                             "text"
                         ]
                     }
+                },
+                "DeepSeek-V3.2-Speciale": {
+                    "name": "DeepSeek V3.2 Speciale",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "gpt-oss-120b": {
+                    "name": "GPT OSS 120B",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "gpt-oss-20b": {
+                    "name": "GPT OSS 20B",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "qwen3.8-27b": {
+                    "name": "Qwen 3.8 27B",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "gpt-6.1-terra": {
+                    "name": "GPT 6.1 Terra",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "gpt-6-luna": {
+                    "name": "GPT 6 Luna",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "muse-ember-1.1": {
+                    "name": "Muse Ember 1.1",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
                 }
             }
         }
