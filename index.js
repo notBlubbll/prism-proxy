@@ -2873,6 +2873,7 @@ export const ProxyRpc = {
   methods: {
     usage: { input: obj, output: obj },
     status: { input: obj, output: obj },
+    limits: { input: obj, output: obj },
     keysList: { input: obj, output: obj },
     keysUpdate: {
       input: obj,
@@ -3079,7 +3080,7 @@ export default {
     // HTTP routes where `JSON.stringify` silently omits them. Round-tripping
     // through JSON keeps the RPC responses strictly identical to the HTTP ones.
     const jsonSafe = (value) => JSON.parse(JSON.stringify(value));
-    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, keysReport, applyKeysUpdate, runPing });
+    const reporters = (globalThis.__prismReporters ||= { usageReport, statusReport, limitsReport, keysReport, applyKeysUpdate, runPing });
     try {
       if (ctx?.rpc?.register) {
         await ctx.rpc.register(ProxyRpc, {
@@ -3088,6 +3089,7 @@ export default {
           // "t(a).then is not a function" — async here isn't optional.
           usage: async () => jsonSafe(reporters.usageReport()),
           status: async () => jsonSafe(reporters.statusReport()),
+          limits: async () => jsonSafe(reporters.limitsReport()),
           keysList: async () => {
             try { return jsonSafe(reporters.keysReport()); }
             catch (e) { log(`keysList RPC handler threw: ${e?.stack || e}`); throw e; }

@@ -26,6 +26,7 @@ const panelObj = { type: "object", additionalProperties: true };
 const panelRpc = { id: "prism.panel", events: {}, methods: {
   usage: { input: panelObj, output: panelObj },
   status: { input: panelObj, output: panelObj },
+  limits: { input: panelObj, output: panelObj },
   keysList: { input: panelObj, output: panelObj },
   keysUpdate: {
     input: panelObj,
@@ -60,6 +61,7 @@ async function httpJson(url, opts) {
 // Live retry state from the proxy's /status, read by the composer pill. One
 // signal for every window, refreshed once a second.
 const [proxyStatus, setProxyStatus] = createSignal(null);
+const [planLimits, setPlanLimits] = createSignal(null);
 // Last fetched panel snapshots cached at module scope so switching sessions
 // (which mounts a fresh panel DOM before the first refresh settles) renders
 // immediately with current data instead of showing "…" / empty tables for 5s+.
@@ -404,6 +406,78 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   rates.className = "prism-live-rates";
   live.append(caption, rates);
   root.appendChild(live);
+
+  // ---- plan limits (minute / 5-hour / week) -------------------------------
+  const plan = document.createElement("section");
+  plan.setAttribute("aria-label", "Plan limits");
+  const planCaption = document.createElement("strong");
+  planCaption.textContent = "Plan limits";
+  const planRates = document.createElement("div");
+  planRates.className = "prism-live-rates";
+  plan.append(planCaption, planRates);
+  root.appendChild(plan);
+
+  const PLAN_LABELS = [
+    ["requests", "req"],
+    ["input", "in"],
+    ["cacheWrite", "cw"],
+    ["cacheRead", "cr"],
+    ["output", "out"],
+    ["cost", "$"],
+  ];
+  const PLAN_WINDOW_NAMES = { minute: "Minute", fiveHour: "5 hours", week: "Week" };
+  const planRows = new Map();
+  createEffect(() => {
+    const data = planLimits();
+    if (!data?.windows) {
+      planRates.textContent = "Plan limits unavailable";
+      planRows.clear();
+      return;
+    }
+    const rows = [];
+    for (const [name, w] of Object.entries(data.windows)) {
+      const title = PLAN_WINDOW_NAMES[name] || name;
+      let worst = null;
+      const parts = [];
+      for (const [field, short] of PLAN_LABELS) {
+        const cap = w.caps?.[field];
+        if (!cap) continue;
+        const used = w.used?.[field] || 0;
+        const pct = (used / cap) * 100;
+        parts.push(`${short} ${fmt(used)} / ${fmt(cap)} (${pct.toFixed(1)}%)`);
+        if (!worst || pct > worst.pct) worst = { field, short, used, cap, pct };
+      }
+      if (!worst) continue;
+      if (!planRows.has(name)) {
+        const row = document.createElement("div");
+        row.className = "prism-rate";
+        const heading = document.createElement("span");
+        heading.textContent = title;
+        const value = document.createElement("span");
+        const meter = document.createElement("meter");
+        meter.setAttribute("aria-label", `Plan ${title}`);
+        const track = document.createElement("div");
+        track.className = "prism-rate-track";
+        track.appendChild(meter);
+        row.append(heading, value, track);
+        planRows.set(name, { row, value, meter, track });
+      }
+      const { row, value, meter, track } = planRows.get(name);
+      const reset = w.resetInSec > 0 ? `resets in ${idleText(w.resetInSec * 1000)}` : "resetting";
+      meter.max = 100;
+      meter.value = worst.pct;
+      track.style.setProperty("--rate-fill", Math.min(1, worst.pct / 100));
+      value.textContent = `${worst.pct.toFixed(worst.pct >= 10 ? 0 : 1)}% · ${reset}`;
+      row.title = `${title} · ${worst.short} ${fmt(worst.used)} / ${fmt(worst.cap)}\n` +
+        parts.join("\n") + `\n${reset} (${new Date(w.end).toLocaleTimeString()})`;
+      meter.setAttribute("aria-valuetext", row.title);
+      rows.push(row);
+    }
+    for (const [name, r] of planRows) if (!rows.includes(r.row)) planRows.delete(name);
+    if (planRates.childNodes.length !== rows.length || rows.some((row, i) => planRates.children[i] !== row)) {
+      planRates.replaceChildren(...rows);
+    }
+  });
   const rateRows = new Map();
   createEffect(() => {
     const status = proxyStatus();
@@ -1409,15 +1483,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       // Reuse the live `proxyStatus()` signal if it was just fetched instead
       // of issuing a duplicate `panel.status()` RPC on every refresh.
       const liveStatus = proxyStatus();
-      const [usageResult, keysResult, statusResult] = await Promise.allSettled([
+      const [usageResult, keysResult, statusResult, limitsResult] = await Promise.allSettled([
         panel.usage({}),
         panel.keysList({}),
         liveStatus ? Promise.resolve(liveStatus) : panel.status({}),
+        panel.limits({}),
       ]);
       if (usageResult.status !== "fulfilled") throw usageResult.reason || new Error("usage unavailable");
       data = usageResult.value;
       panelCache.data = data;
       error = null;
+      if (limitsResult?.status === "fulfilled") setPlanLimits(limitsResult.value);
       if (keysResult.status === "fulfilled") {
         const kj = keysResult.value;
         if (Array.isArray(kj.sessions)) {
@@ -1499,11 +1575,13 @@ module.exports = {
       const owner = crypto.randomUUID();
       const control = (action,session) => ctx.client.rpc(schedulingRpc).control({action,session,owner});
       const statusUrl = endpoint.replace(/\/usage\/?$/, "/status");
+      const limitsUrl = endpoint.replace(/\/usage\/?$/, "/limits");
       const keysUrl = endpoint.replace(/\/usage\/?$/, "/keys");
       const pingUrl = endpoint.replace(/\/usage\/?$/, "/ping");
       const panel = {
         usage: () => ctx.client.rpc(panelRpc).usage({}).catch(() => httpJson(endpoint)),
         status: () => ctx.client.rpc(panelRpc).status({}).catch(() => httpJson(statusUrl)),
+        limits: () => ctx.client.rpc(panelRpc).limits({}).catch(() => httpJson(limitsUrl)),
         keysList: () => ctx.client.rpc(panelRpc).keysList({}).catch(() => httpJson(keysUrl)),
         keysUpdate: (payload) => ctx.client.rpc(panelRpc).keysUpdate(payload || {})
           .catch(() => httpJson(keysUrl, { method: "POST", body: JSON.stringify(payload || {}) })),
