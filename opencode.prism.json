@@ -1272,6 +1272,19 @@
                             "text"
                         ]
                     }
+                },
+                "gpt-6-sol": {
+                    "name": "GPT 6 Sol",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
                 }
             }
         }
