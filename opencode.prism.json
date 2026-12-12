@@ -1236,7 +1236,7 @@
                 },
                 "gpt-6.1-terra": {
                     "name": "GPT 6.1 Terra",
-                    "package": "@opencode/ai/providers/openai-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1249,7 +1249,7 @@
                 },
                 "gpt-6-luna": {
                     "name": "GPT 6 Luna",
-                    "package": "@opencode/ai/providers/openai-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1275,7 +1275,7 @@
                 },
                 "gpt-6-sol": {
                     "name": "GPT 6 Sol",
-                    "package": "@opencode/ai/providers/openai-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
                     "capabilities": {
                         "tools": true,
                         "input": [

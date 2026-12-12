@@ -93,7 +93,7 @@ const ROOT_MODELS = new Map([
   ["fas/glm-5.3-flash", "/chat/completions"], ["fas/qwen-3.8-27b-uncensored", "/chat/completions"],
   ["prism/auto", "/chat/completions"], ["prism/auto-human", "/chat/completions"],
   ["prism/auto-jb", "/chat/completions"], ["prism/caveman", "/chat/completions"],
-  ["gpt-6.1-terra", "/chat/completions"], ["gpt-6-sol", "/chat/completions"],
+  ["gpt-6.1-terra", "/responses"], ["gpt-6-sol", "/responses"], ["gpt-6-luna", "/responses"],
 ]);
 // Models the panel's "Ping models" button checks when the request names none.
 // Root chat models are the ones the gateway still lists; a Doway model can be
