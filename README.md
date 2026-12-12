@@ -149,6 +149,7 @@ Costs are list-price estimates, not what PrismRouter bills.
 - `GET /healthz` -> `prism-proxy OK`
 - `GET /status` -> limits, queue, per-model counters, key slots, global window
 - `GET /usage` -> 24u / 24h / 7d / 30d / all windows
+- `GET /limits` -> plan quota progress: minute, 5-hour and week windows (requests, input, cache write/read, output, cost), with caps and reset times
 - `GET /keys` -> masked pool and session pins
 - `POST /keys` -> add, set, remove, pin
 - `POST /admin/reload` with `x-prism-admin: 1` -> hot-reload `index.js`
@@ -180,6 +181,9 @@ Costs are list-price estimates, not what PrismRouter bills.
 | `PRISM_PROXY_MAX_IMAGES` | `6` | max image parts kept in a request |
 | `PRISM_PROXY_PING_TIMEOUT_MS` | `30000` | hard limit for one ping |
 | `PRISM_PROXY_PING_WAIT_MS` | `180000` | slot wait for a ping |
+| `PRISM_PROXY_PLAN` | built-in plan | JSON caps for `/limits`, e.g. `{"week":{"cost":300}}` |
+| `PRISM_PROXY_PLAN_ANCHOR` | `2026-12-12T19:00:00Z` | ISO instant on a 5-hour quota boundary |
+| `PRISM_PROXY_PLAN_START` | none | ISO instant the current plan's quota clock started; older history is ignored |
 
 ## One plugin: server and panel
 

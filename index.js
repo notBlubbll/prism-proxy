@@ -535,6 +535,112 @@ function usageReport() {
   return out;
 }
 
+// ---- plan limits -----------------------------------------------------------
+// The plan the key is billed against. Windows match the upstream dashboard:
+// a wall-clock minute, a 5-hour block anchored at 19:00Z, and the UTC week
+// starting Monday 00:00Z. Override any cap with PRISM_PROXY_PLAN (JSON, same
+// shape) without editing this file.
+const PLAN_LIMITS_DEFAULT = {
+  minute: { requests: 40 },
+  fiveHour: { input: 50e6, cacheWrite: 60e6, cacheRead: 600e6, output: 12e6, cost: 40 },
+  week: { requests: 20000, input: 400e6, cacheWrite: 500e6, cacheRead: 5e9, output: 90e6, cost: 300 },
+};
+const PLAN_LIMITS = (() => {
+  try {
+    const extra = JSON.parse(process.env.PRISM_PROXY_PLAN || "{}");
+    const merged = {};
+    for (const name of Object.keys(PLAN_LIMITS_DEFAULT)) {
+      merged[name] = { ...PLAN_LIMITS_DEFAULT[name], ...(extra[name] || {}) };
+    }
+    return merged;
+  } catch { return PLAN_LIMITS_DEFAULT; }
+})();
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+// The 5-hour blocks are anchored to the vendor's reset time, not to UTC
+// midnight (5h blocks cannot align with both). PRISM_PROXY_PLAN_ANCHOR takes an
+// ISO instant that is one of those boundaries; the default is the latest reset
+// seen on the dashboard.
+const FIVE_HOUR_ANCHOR = (() => {
+  const raw = process.env.PRISM_PROXY_PLAN_ANCHOR || "2026-12-12T19:00:00Z";
+  const t = Date.parse(raw);
+  return Number.isFinite(t) ? t : Date.UTC(2026, 11, 12, 19, 0, 0);
+})();
+// The vendor's weekly quota can start when the plan does, not at the previous
+// Monday. Set this to that instant so older proxy history is not counted.
+const PLAN_START = (() => {
+  const t = Date.parse(process.env.PRISM_PROXY_PLAN_START || "");
+  return Number.isFinite(t) ? t : 0;
+})();
+
+function minuteWindow(now) {
+  const start = Math.floor(now / MINUTE) * MINUTE;
+  return { start, end: start + MINUTE };
+}
+function fiveHourWindow(now) {
+  const block = 5 * HOUR;
+  const end = FIVE_HOUR_ANCHOR + Math.ceil((now - FIVE_HOUR_ANCHOR) / block) * block;
+  return { start: end - block, end };
+}
+function weekWindow(now) {
+  const d = new Date(now);
+  const back = (d.getUTCDay() + 6) % 7;
+  const start = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - back * DAY;
+  return { start, end: start + 7 * DAY };
+}
+
+// Prompt tokens already include cached reads and cache writes, so the vendor's
+// "input" bucket is the remainder.
+function sumPlanWindow(records, start, end) {
+  const acc = { requests: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, cost: 0 };
+  for (const r of records) {
+    if (r.t < start || r.t >= end) continue;
+    acc.requests++;
+    const cacheWrite = r.cacheWrite || 0;
+    const cacheRead = r.c || 0;
+    acc.input += Math.max(0, (r.i || 0) - cacheRead - cacheWrite);
+    acc.cacheWrite += cacheWrite;
+    acc.cacheRead += cacheRead;
+    acc.output += r.o || 0;
+    acc.cost += recordCost(r);
+  }
+  acc.cost = +acc.cost.toFixed(4);
+  return acc;
+}
+
+function limitsReport() {
+  pruneUsage();
+  const now = Date.now();
+  const windows = {
+    minute: minuteWindow(now),
+    fiveHour: fiveHourWindow(now),
+    week: weekWindow(now),
+  };
+  if (PLAN_START > 0) {
+    for (const w of Object.values(windows)) w.start = Math.max(w.start, PLAN_START);
+  }
+  const out = { updated: now, plan: PLAN_LIMITS, planStart: PLAN_START || null, windows: {} };
+  for (const [name, w] of Object.entries(windows)) {
+    const used = sumPlanWindow(usage.records, w.start, w.end);
+    const caps = PLAN_LIMITS[name] || {};
+    const percent = {};
+    for (const [field, cap] of Object.entries(caps)) {
+      if (!cap) continue;
+      percent[field] = +(((used[field] || 0) / cap) * 100).toFixed(2);
+    }
+    out.windows[name] = {
+      start: new Date(w.start).toISOString(),
+      end: new Date(w.end).toISOString(),
+      resetInSec: Math.max(0, Math.round((w.end - now) / 1000)),
+      used,
+      caps,
+      percent,
+    };
+  }
+  return out;
+}
+
 const LOG_FILE = path.join(HOME_DIR, ".prism-proxy.log");
 const USAGE_FILE = path.join(HOME_DIR, ".prism-usage.json");
 const USAGE_LOG = path.join(HOME_DIR, ".prism-usage.jsonl");
@@ -1936,6 +2042,10 @@ async function handle(req, res) {
   }
   if (req.method === "GET" && url.pathname === "/usage") {
     return send(res, 200, "application/json", JSON.stringify(usageReport(), null, 2) + "\n",
+      { "cache-control": "no-store", "access-control-allow-origin": "*" });
+  }
+  if (req.method === "GET" && url.pathname === "/limits") {
+    return send(res, 200, "application/json", JSON.stringify(limitsReport(), null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/status") {
