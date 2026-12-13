@@ -1288,7 +1288,7 @@
                 },
                 "blind/and/slow/claude-fable-5-2": {
                     "name": "Claude Fable 5.2 (blind, slow)",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1298,13 +1298,55 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
                         }
+                    },
+                    "variants": [
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "medium",
+                            "settings": {
+                                "reasoningEffort": "medium"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
+                            }
+                        },
+                        {
+                            "id": "max",
+                            "settings": {
+                                "reasoningEffort": "max"
+                            }
+                        }
+                    ],
+                    "compatibility": {
+                        "maxTokensField": "max_tokens"
                     }
                 },
                 "blind/and/sometimes/slow/claude-opus-5-5": {
                     "name": "Claude Opus 5.5 (blind, slow)",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1314,13 +1356,55 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
                         }
+                    },
+                    "variants": [
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "medium",
+                            "settings": {
+                                "reasoningEffort": "medium"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
+                            }
+                        },
+                        {
+                            "id": "max",
+                            "settings": {
+                                "reasoningEffort": "max"
+                            }
+                        }
+                    ],
+                    "compatibility": {
+                        "maxTokensField": "max_tokens"
                     }
                 },
                 "blind/claude-opus-5-5": {
                     "name": "Claude Opus 5.5 (blind)",
-                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "package": "@opencode/ai/providers/openai-compatible",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1330,8 +1414,50 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh",
+                                "max"
+                            ]
                         }
+                    },
+                    "variants": [
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "medium",
+                            "settings": {
+                                "reasoningEffort": "medium"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
+                            }
+                        },
+                        {
+                            "id": "max",
+                            "settings": {
+                                "reasoningEffort": "max"
+                            }
+                        }
+                    ],
+                    "compatibility": {
+                        "maxTokensField": "max_tokens"
                     }
                 },
                 "blind/gpt-6.2-sol": {

@@ -95,8 +95,8 @@ const ROOT_MODELS = new Map([
   ["prism/auto-jb", "/chat/completions"], ["prism/caveman", "/chat/completions"],
   ["gpt-6.1-terra", "/responses"], ["gpt-6-sol", "/responses"], ["gpt-6-luna", "/responses"],
   ["blind/gpt-6.2-sol", "/responses"],
-  ["blind/and/slow/claude-fable-5-2", "/messages"], ["blind/and/sometimes/slow/claude-opus-5-5", "/messages"],
-  ["blind/claude-opus-5-5", "/messages"],
+  ["blind/and/slow/claude-fable-5-2", "/chat/completions"], ["blind/and/sometimes/slow/claude-opus-5-5", "/chat/completions"],
+  ["blind/claude-opus-5-5", "/chat/completions"],
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
   ["z/glm-5.3-flash", "/chat/completions"], ["z/glm-5.4", "/chat/completions"],
 ]);
@@ -1450,12 +1450,12 @@ async function pingModels(models, fallbackAuth) {
 // captioned with the vision model, the image part is replaced by the caption
 // text, and the request continues to the ORIGINAL model. Captions are cached by
 // image hash, so a screenshot resent on a later turn costs nothing.
-const VISION_MODEL_DEFAULT = "gpt-5.4-nano";
+const VISION_MODEL_DEFAULT = "z/glm-5.3-flash";
 // The doway models accept images natively, so no model is captioned by default.
 // Captioning throws the pixels away, which breaks anything that needs the actual
 // image. List a model here only if it really cannot see. A rejected image
 // request still falls back to captions automatically.
-const VISION_TARGETS_DEFAULT = "";
+const VISION_TARGETS_DEFAULT = "blind/*,deepseek-v4-pro";
 const VISION_PROMPT_DEFAULT =
   "Describe this image in full detail for a text-only assistant that cannot see it. " +
   "Transcribe all text, code, UI labels, error messages, tables and diagrams exactly. " +
@@ -1586,6 +1586,73 @@ async function analyzeImage({ auth, url, slot = 0, session, policy, signal }) {
     if (attempt < 3) await sleep(400 * attempt);
   }
   throw lastErr || new Error("vision analysis failed");
+}
+
+// Anthropic-shape handoff: /v1/messages carries images as {type:"image", source}
+// blocks instead of image_url parts, so the chat walker never sees them.
+function collectAnthropicImages(body) {
+  const out = [];
+  const walk = (content) => {
+    if (!Array.isArray(content)) return;
+    for (let i = 0; i < content.length; i++) {
+      const part = content[i];
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "image") {
+        const src = part.source || {};
+        let url = null;
+        if (src.type === "base64" && typeof src.data === "string") {
+          url = `data:${src.media_type || "image/png"};base64,${src.data}`;
+        } else if (src.type === "url" && typeof src.url === "string") {
+          url = src.url;
+        } else if (typeof part.url === "string") {
+          url = part.url;
+        }
+        if (url) out.push({ content, index: i, url });
+      } else if (part.type === "tool_result") {
+        walk(part.content);
+      } else if (part.type === "image_url") {
+        const url = imageUrlOf(part);
+        if (url) out.push({ content, index: i, url });
+      }
+    }
+  };
+  for (const message of Array.isArray(body?.messages) ? body.messages : []) walk(message?.content);
+  return out;
+}
+
+async function visionHandoffAnthropic(rawBody, model, auth, force = false, slot = 0, session, policy, signal) {
+  if (!VISION_ENABLED || !model || model === VISION_MODEL) return rawBody;
+  if (!force && !targetMatches(model)) return rawBody;
+  let json;
+  try { json = JSON.parse(rawBody.toString("utf8")); } catch { return rawBody; }
+  const imgs = collectAnthropicImages(json);
+  if (imgs.length === 0) return rawBody;
+  let analyzed = 0, cached = 0, failed = 0;
+  for (const img of imgs) {
+    const key = createHash("sha256").update(img.url).digest("hex");
+    let desc = visionCacheGet(key);
+    if (desc) {
+      cached++;
+    } else {
+      try {
+        desc = await analyzeImage({ auth, url: img.url, slot, session, policy, signal });
+        visionCacheSet(key, desc);
+        analyzed++;
+      } catch (e) {
+        log(`vision handoff failed: ${e?.message || e}`);
+        desc = null;
+        failed++;
+      }
+    }
+    img.content[img.index] = {
+      type: "text",
+      text: desc
+        ? `[Image attached by the user — description produced by ${VISION_MODEL}:]\n${desc}`
+        : "[Image attached by the user — vision analysis unavailable]",
+    };
+  }
+  log(`vision handoff (messages) for ${model}: ${imgs.length} image(s), ${analyzed} analyzed, ${cached} cached, ${failed} failed`);
+  return Buffer.from(JSON.stringify(json));
 }
 
 // Replace every image part in `rawBody` with its caption. Returns the original
@@ -2111,8 +2178,14 @@ async function handle(req, res) {
         body = trimmed;
       }
     }
-    if (isChat && model) {
+    if (isChat && model && !String(model).startsWith(KLY_PREFIX)) {
       body = await visionHandoff(body, model, req.headers.authorization, false, keySlot, sessionId, policy, signal);
+      const after = readRequest(body);
+      if (after.model) meta = after;
+      model = after.model || model;
+    }
+    if (isMessages && model) {
+      body = await visionHandoffAnthropic(body, model, req.headers.authorization, false, keySlot, sessionId, policy, signal);
       const after = readRequest(body);
       if (after.model) meta = after;
       model = after.model || model;
