@@ -1285,6 +1285,147 @@
                             "text"
                         ]
                     }
+                },
+                "blind/and/slow/claude-fable-5-2": {
+                    "name": "Claude Fable 5.2 (blind, slow)",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    }
+                },
+                "blind/and/sometimes/slow/claude-opus-5-5": {
+                    "name": "Claude Opus 5.5 (blind, slow)",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    }
+                },
+                "blind/claude-opus-5-5": {
+                    "name": "Claude Opus 5.5 (blind)",
+                    "package": "@opencode/ai/providers/anthropic-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    }
+                },
+                "blind/gpt-6.2-sol": {
+                    "name": "GPT 6.2 Sol (blind)",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ]
+                    }
+                },
+                "z/glm-5.2": {
+                    "name": "GLM 5.2",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "z/glm-5.3": {
+                    "name": "GLM 5.3",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "z/glm-5.3-flash": {
+                    "name": "GLM 5.3 Flash",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
+                },
+                "z/glm-5.4": {
+                    "name": "GLM 5.4",
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true
+                        }
+                    },
+                    "compatibility": {
+                        "reasoningField": "reasoning_content",
+                        "maxTokensField": "max_tokens"
+                    }
                 }
             }
         }
