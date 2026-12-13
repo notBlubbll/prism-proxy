@@ -3476,10 +3476,13 @@ async function hotReload() {
   // first try. If it still races, the bind retry (every 5s) picks it up.
   await new Promise((r) => setTimeout(r, 300));
   try {
+    globalThis.__prismHotReloadServerOnly = true;
     await mod.default.setup({});
   } catch (e) {
     log(`hot reload: the new copy failed to start: ${e?.stack || e}`);
     return false;
+  } finally {
+    globalThis.__prismHotReloadServerOnly = false;
   }
   return true;
 }
@@ -3487,6 +3490,13 @@ async function hotReload() {
 export default {
   id: "prism",
   async setup(ctx) {
+    // A hot reload replaces only the HTTP proxy code. There is no plugin ctx in
+    // that path (hotReload passes {}), so skip the catalog/RPC wiring, which the
+    // host already owns, and just bind the port with the new code.
+    if (globalThis.__prismHotReloadServerOnly) {
+      await startServer(Number(process.env.PRISM_PROXY_PORT) || PORT_DEFAULT, "plugin");
+      return () => {};
+    }
     // Registered before startServer's singleton check: the listener is reused
     // across reloads, so setup() returns early there, but the RPC surface must
     // still exist on every load. OpenCode disposes the previous registration -

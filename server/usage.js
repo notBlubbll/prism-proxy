@@ -165,6 +165,9 @@ async function setupScheduling(ctx, endpoint) {
 export default {
   id: "prism",
   async setup(ctx) {
+    // Hot reload starts the proxy with an empty ctx. There is no plugin surface
+    // to wire then, and the host already owns the existing registration.
+    if (!ctx?.rpc) return () => {};
     const endpoint = new URL("v1/models", new URL(".", ctx.options?.usageEndpoint || "http://127.0.0.1:17334/usage"));
     await setupScheduling(ctx,endpoint);
     const cacheKey = `chat-catalog-v1:${endpoint.href}`;
