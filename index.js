@@ -35,7 +35,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
@@ -106,6 +106,34 @@ const ROOT_MODELS = new Map([
 const PING_MODELS_DEFAULT = [...ROOT_MODELS]
   .filter(([, endpoint]) => endpoint !== "/images/generations")
   .map(([id]) => id);
+
+// ---- KLYAPI reroute --------------------------------------------------------
+// Models sent as "kly/<id>" are forwarded to https://klyapi.vercel.app/api/v1
+// with the bare id. That gateway validates chat bodies strictly: assistant
+// messages must not carry reasoning fields ("Unsupported messages[N] field:
+// reasoning.") and reasoning_effort only accepts low/medium/high/xhigh
+// ("Unsupported reasoning_effort."). Bodies are normalized before dispatch and
+// offending parts are stripped+retried once on a 400. Auth: the inbound
+// Authorization (the client's kly bearer) is preferred; PRISM_PROXY_KLY_KEY
+// fills in when the client sends none.
+const KLY_PREFIX = "kly/";
+const KLY_ORIGIN = "https://klyapi.vercel.app";
+const KLY_EFFORTS = new Set(["low", "medium", "high", "xhigh"]);
+// The kly bearer, resolved per request: PRISM_PROXY_KLY_KEY env, then the
+// git-ignored .prism-kly-key file beside keys.json. Never hardcode the key in
+// this file: the plugin directory mirrors a public GitHub repo and must stay
+// pushable. OpenCode's PrismRouter dummy ({env:PRISM_API_KEY}) and the router
+// key pool must never reach KLYAPI: only a real kly_ bearer is forwarded.
+const KLY_KEY_FILE = () => path.join(HOME_DIR, ".prism-kly-key");
+function klyApiKey() {
+  const env = process.env.PRISM_PROXY_KLY_KEY;
+  if (env) return env;
+  try {
+    const fromFile = fs.readFileSync(KLY_KEY_FILE(), "utf8").trim();
+    if (fromFile) return fromFile;
+  } catch {}
+  return "";
+}
 
 // USD per 1M tokens from models.dev (provider `opencode`, falling back to
 // `openai` for models OpenCode does not list), overridable with PRISM_PROXY_PRICING.
@@ -228,7 +256,7 @@ function recordCost(r) {
 // Retries after an upstream 429 before the 429 is handed to the client.
 const MAX_429_RETRIES = 6;
 // Retry budget for failures other than an upstream HTTP 502.
-const MAX_5XX_RETRIES = 5;
+const MAX_5XX_RETRIES = 14;
 // Wall-clock ceiling for 429 waits on a single request.
 const RATE_LIMIT_BUDGET_MS = Number(process.env.PRISM_PROXY_RL_BUDGET_MS) || 10 * 60 * 1000;
 // Never trust a retry-after beyond this; a stuck upstream must not park a turn.
@@ -1478,6 +1506,10 @@ const visionCache = (globalThis.__prismVisionCache ||= new Map());
 //   - if the provider blocks it (content filter, error, unknown finish, 4xx),
 //     the same body is re-dispatched to a handoff model instead.
 const COMPACTION_ENABLED = !/^(0|false|off)$/i.test(process.env.PRISM_PROXY_COMPACTION || "1");
+// Buffer chat-completions streams until a complete turn, so mid-stream resets
+// and in-band errors retry the same body instead of failing it with
+// "stream interrupted - please try again". PRISM_PROXY_BUFFER=0 pipes as it streams.
+const BUFFER_STREAMS = !/^(0|false|off)$/i.test(process.env.PRISM_PROXY_BUFFER || "1");
 const COMPACTION_MODEL = process.env.PRISM_PROXY_COMPACTION_MODEL || "gpt-6.2-sol";
 const COMPACTION_MIN_CHARS = Number(process.env.PRISM_PROXY_COMPACTION_MIN_BYTES) || 20000;
 // Finish reasons that mean "the provider refused", not "the answer ended".
@@ -1855,8 +1887,11 @@ function upstreamTransportFailure(error, retryDisconnects) {
 }
 
 function targetUrl(urlPath, model) {
-  const base = ROOT_MODELS.has(model) ? ROOT_PATH : UPSTREAM_PATH;
   const suffix = urlPath.replace(/^\/v1(?=\/)/, "");
+  if (typeof model === "string" && model.startsWith(KLY_PREFIX)) {
+    return new URL(`/api/v1${suffix}`, KLY_ORIGIN);
+  }
+  const base = ROOT_MODELS.has(model) ? ROOT_PATH : UPSTREAM_PATH;
   return new URL(base + suffix, UPSTREAM);
 }
 
@@ -1872,6 +1907,14 @@ async function appendRootModels(raw, headers, search) {
       if (ROOT_MODELS.has(entry.id) && !seen.has(entry.id)) {
         catalog.data.push(entry);
         seen.add(entry.id);
+      }
+    }
+    // Rerouted models served from their own upstream, not PrismRouter's catalog.
+    for (const id of ["gpt-6.1-sol"]) {
+      const alias = `kly/${id}`;
+      if (!seen.has(alias)) {
+        catalog.data.push({ id: alias, object: "model", created: 0, owned_by: "klyapi" });
+        seen.add(alias);
       }
     }
     return JSON.stringify(catalog);
@@ -2144,6 +2187,7 @@ async function handle(req, res) {
       model = typeof field === "string" ? field : null;
     } catch { return sendJson(res, 400, '{"error":{"message":"Invalid multipart image request"}}'); }
   }
+  const inboundAuth = req.headers.authorization;
   const sessionId = req.headers["x-opencode-session-id"] || req.headers["x-opencode-session"] || null;
   const policy = { background:req.headers['x-prism-priority'] === 'background', ancestors:String(req.headers['x-prism-ancestors'] || '').split(',').filter(Boolean).slice(0,64) };
   // With a key pool configured, this request goes out on the key its session is
@@ -2199,6 +2243,25 @@ async function handle(req, res) {
       return await runCompaction(req, res, url, body, model, keySlot, signal, policy);
     }
 
+    // KLYAPI reroute (kly/*): normalize the body for that gateway's strict
+    // validation, expose the bare model id, and authenticate with the
+    // client-supplied kly key instead of the PrismRouter pool.
+    const isKly = (isChat || isResponses) && typeof model === "string" && model.startsWith(KLY_PREFIX);
+    if (isKly) {
+      body = prepareKlyBody(body);
+      const relabeled = readRequest(body);
+      if (relabeled.model) { meta = relabeled; model = relabeled.model; }
+      else model = model.slice(KLY_PREFIX.length);
+      const klyAuth = (typeof inboundAuth === "string" && inboundAuth.startsWith("Bearer kly_"))
+        ? inboundAuth
+        : `Bearer ${klyApiKey()}`;
+      req.headers.authorization = klyAuth;
+      log(`kly reroute: ${model} -> ${KLY_ORIGIN} (${body.length} bytes)`);
+      // Diagnosis: capture the inbound headers the proxy would forward, so the
+      // exact upstream wire request can be replayed in isolation.
+      try { fs.writeFileSync(path.join(HOME_DIR, ".prism-last-kly-headers.json"), JSON.stringify(req.headers, null, 2), "utf8"); } catch {}
+    }
+
     let estTokens = estimateTokens(body, meta.maxTokens);
     let reservation = null;
     let spilledFrom = null;
@@ -2233,6 +2296,7 @@ async function handle(req, res) {
     let gatewayAttempts = 0;
     let serverAttempts = 0;
     let rateAttempts = 0;
+    let klyFixups = 0;
     const budgetStart = Date.now();
     const reserveAttempt = async (maxWaitMs) => {
       PROXY_STATE.queued++;
@@ -2241,7 +2305,9 @@ async function handle(req, res) {
       try { return await acquire(model, estTokens, maxWaitMs, keySlot, signal, budget, sessionId, policy); } finally { PROXY_STATE.queued--; }
     };
     while (!signal.aborted && !res.writableEnded) {
-      if ((textRequest || isImage) && model && (sessionId || hasLimiter(model, keySlot))) {
+      // KLYAPI meters its own key, not PrismRouter's: the prism per-minute
+      // request/token windows do not apply to a kly/* reroute.
+      if ((textRequest || isImage) && model && !isKly && (sessionId || hasLimiter(model, keySlot))) {
         const rule = !gatewayAttempts && !spilledFrom && OVERFLOW.get(model);
         reservation = await reserveAttempt(rule ? rule.maxWaitMs : 0);
         if (reservation?.spill) {
@@ -2257,7 +2323,9 @@ async function handle(req, res) {
         retry5xx: textRequest,
         signal,
         isMessages, isImage,
-        retryEffort: isMessages,
+        retryEffort: isMessages || isResponses,
+        hasTools: Array.isArray(meta.json?.tools) && meta.json.tools.length > 0,
+        kly: isKly,
         retry429: !!model && (textRequest || isImage),
       });
       if (signal.aborted) return;
@@ -2291,6 +2359,24 @@ async function handle(req, res) {
         body = stripped;
         estTokens = estimateTokens(body, meta.maxTokens);
         log(`retrying ${model} without output_config.effort`);
+        continue;
+      }
+      if (result.klyMsgField) {
+        if (++klyFixups > 3) return sendJson(res, result.status, result.text);
+        const stripped = dropKlyMessageField(body, result.klyMsgField);
+        if (stripped === body) return sendJson(res, result.status, result.text);
+        body = stripped;
+        estTokens = estimateTokens(body, meta.maxTokens);
+        log(`kly gateway rejected messages[].${result.klyMsgField}; stripped and retrying`);
+        continue;
+      }
+      if (result.klyEffortRejected) {
+        if (++klyFixups > 3) return sendJson(res, result.status, result.text);
+        const stripped = dropKlyTopLevelField(body, "reasoning_effort");
+        if (stripped === body) return sendJson(res, result.status, result.text);
+        body = stripped;
+        estTokens = estimateTokens(body, meta.maxTokens);
+        log("kly gateway rejected reasoning_effort; dropped and retrying");
         continue;
       }
       if (result.serverError) {
@@ -2341,6 +2427,113 @@ async function handle(req, res) {
 
 // One upstream attempt. Resolves {done:true} when the client has been answered,
 // or {retry:true,status,headers,text} when the 429 should be absorbed.
+// ---- tool-call text repair -------------------------------------------------
+// Some models print the call they mean to make instead of emitting a tool call:
+//   {"name": "shell", "arguments": { "command": "..." }}
+// When the request carried tools, that text is repaired into a real call so the
+// harness runs it instead of showing JSON to the user.
+function parseToolCallText(text) {
+  if (typeof text !== "string") return null;
+  let t = text.trim();
+  const fence = /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(t);
+  if (fence) t = fence[1].trim();
+  if (!t.startsWith("{") || !t.endsWith("}")) return null;
+  let parsed;
+  try { parsed = JSON.parse(t); } catch { return null; }
+  if (!parsed || typeof parsed.name !== "string" || !parsed.name) return null;
+  let args = parsed.arguments;
+  if (typeof args === "string") {
+    try { args = JSON.parse(args); } catch { return null; }
+  }
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  return { name: parsed.name, arguments: args };
+}
+
+function newToolCallId() {
+  return "call_" + randomBytes(12).toString("hex");
+}
+
+function rewriteChatToolText(raw) {
+  let json;
+  try { json = JSON.parse(raw); } catch { return null; }
+  const choice = json?.choices?.[0];
+  const message = choice?.message;
+  if (!message) return null;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) return null;
+  const call = parseToolCallText(message.content);
+  if (!call) return null;
+  message.tool_calls = [{
+    id: newToolCallId(),
+    type: "function",
+    function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+  }];
+  message.content = null;
+  choice.finish_reason = "tool_calls";
+  return JSON.stringify(json);
+}
+
+function rewriteChatStreamToolText(allText) {
+  const chunks = [];
+  let content = "";
+  let reasoning = "";
+  let id = "";
+  let created = 0;
+  let model = "";
+  let usage = null;
+  let sawToolCall = false;
+  for (const line of allText.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let event;
+    try { event = JSON.parse(payload); } catch { continue; }
+    chunks.push(event);
+    if (event.id) id = id || event.id;
+    if (event.created) created = created || event.created;
+    if (event.model) model = model || event.model;
+    if (event.usage) usage = event.usage;
+    const delta = event.choices?.[0]?.delta;
+    if (!delta) continue;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) sawToolCall = true;
+    if (typeof delta.content === "string") content += delta.content;
+    if (typeof delta.reasoning_content === "string") reasoning += delta.reasoning_content;
+    else if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+  }
+  if (sawToolCall) return null;
+  const call = parseToolCallText(content);
+  if (!call) return null;
+  const head = {
+    id: id || "chatcmpl-" + randomBytes(8).toString("hex"),
+    object: "chat.completion.chunk",
+    created: created || Math.floor(Date.now() / 1000),
+    model: model || "unknown",
+    choices: [{
+      index: 0,
+      delta: {
+        role: "assistant",
+        content: null,
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+        tool_calls: [{
+          index: 0,
+          id: newToolCallId(),
+          type: "function",
+          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+        }],
+      },
+      finish_reason: null,
+    }],
+  };
+  const tailChunk = {
+    id: head.id,
+    object: head.object,
+    created: head.created,
+    model: head.model,
+    choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    ...(usage ? { usage } : {}),
+  };
+  return `data: ${JSON.stringify(head)}\n\ndata: ${JSON.stringify(tailChunk)}\n\ndata: [DONE]\n\n`;
+}
+
 function forward(req, res, url, body, model, isChat, opts = {}) {
   return new Promise((resolve) => {
     const headers = buildForwardHeaders(req.headers, body.length);
@@ -2371,7 +2564,16 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
 
     let up;
     try {
-      up = upstreamRequest(targetUrl(url.pathname + url.search, model), { method: req.method, headers, signal: opts.signal });
+      // opts.kly must decide the target here: `model` is already relabeled to
+      // the bare id (prefix stripped by prepareKlyBody), so targetUrl cannot
+      // see the reroute anymore. Sending a kly/* body to PrismRouter's Doway
+      // endpoint is what produced the 401 "Invalid or missing proxy API key"
+      // and the 400 "output_config.effort requires a model that supports
+      // per-turn effort".
+      const target = opts.kly
+        ? new URL(`/api/v1${url.pathname.replace(/^\/v1(?=\/)/, "")}${url.search}`, KLY_ORIGIN)
+        : targetUrl(url.pathname + url.search, model);
+      up = upstreamRequest(target, { method: req.method, headers, signal: opts.signal });
     } catch (err) {
       return failTransport(err);
     }
@@ -2456,6 +2658,14 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
             if (status === 400 && opts.retryEffort && /output_config\.effort requires a model that supports per-turn effort/.test(text)) {
               return finish({ effortRejected: true, status, headers: rawRes.headers, text });
             }
+            // KLYAPI 400s: an unsupported assistant-message field or an unknown
+            // reasoning_effort is a fixable body-shape problem; the caller
+            // strips the offending part and retries once.
+            if (status === 400 && opts.kly) {
+              const mf = /Unsupported messages\[\d+\] field: ([A-Za-z_]+)\./.exec(text);
+              if (mf) return finish({ klyMsgField: mf[1], status, text });
+              if (/Unsupported reasoning_effort/.test(text)) return finish({ klyEffortRejected: true, status, text });
+            }
             res.writeHead(status, hdrs);
             res.end(text);
             finish({ done: true });
@@ -2473,12 +2683,89 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       }
 
       log(`res ${status} model=${model || "-"} ct=${hdrs["content-type"] || "-"}`);
+      // Buffered chat streams: nothing is committed to the client until the
+      // upstream proves a complete turn (finish_reason + [DONE]). A mid-stream
+      // reset or in-band error retries the SAME body instead of surfacing
+      // "stream interrupted - please try again" and failing the turn. One end
+      // handler covers both modes: for pipe flows below it finds headersSent
+      // already true and finishes normally; for buffered flows it judges the
+      // complete accumulated text, so a chunk boundary can never split a
+      // frame's markers. PRISM_PROXY_BUFFER=0 restores pipe-as-it-streams.
+      const wantsToolRepair = status === 200 && isChat && !!opts.hasTools;
+      const buffering = status === 200 && isChat && (
+        (eventStream && (opts.retry5xx || wantsToolRepair) && (BUFFER_STREAMS || wantsToolRepair)) ||
+        (!eventStream && wantsToolRepair)
+      );
+      const bufChunks = buffering ? [] : null;
+      let bufSize = 0;
+      // Attached BEFORE failTransport, so a mid-stream reset on a buffered
+      // stream retries the same body instead of surfacing transport JSON.
+      if (buffering) {
+        upRes.on("error", () => {
+          if (settled || opts.signal?.aborted) return;
+          log(`stream connection reset for ${model || "-"} (buffered ${bufSize} bytes); retrying the same body`);
+          finish({ serverError: true, status: 502, headers: rawRes.headers, text: "" });
+        });
+      }
       upRes.on("error", failTransport);
+      upRes.on("data", (c) => {
+        if (!buffering) return;
+        bufSize += c.length;
+        bufChunks.push(c);
+      });
       upRes.on("end", () => {
         if (settled || opts.signal?.aborted) return finish({ done: true });
+        if (buffering) {
+          if (!eventStream) {
+            let out = Buffer.concat(bufChunks);
+            if (wantsToolRepair) {
+              const fixed = rewriteChatToolText(out.toString("utf8"));
+              if (fixed) {
+                out = Buffer.from(fixed);
+                log(`repaired a text tool call (non-stream) for ${model || "-"}`);
+              }
+            }
+            res.writeHead(status, hdrs);
+            res.end(out);
+            return finish({ done: true, status, bytes: out.length, tail, usage: readUsage?.(), timing: timing2() });
+          }
+          const allText = Buffer.concat(bufChunks).toString("utf8");
+          const sawFinish = /"finish_reason"\s*:\s*"(?!null)/.test(allText);
+          const sawDone = /\[DONE\]/.test(allText);
+          // An in-band SSE error frame (data: {"error":...}) after the content
+          // chunks. Decisive: such a stream can never be a complete turn, even
+          // if choices/content frames are also present.
+          const errLine = allText.match(/^data:\s*(\{"error".*)$/m);
+          if (sawFinish && sawDone && !errLine) {
+            let out = Buffer.concat(bufChunks);
+            if (wantsToolRepair) {
+              const fixed = rewriteChatStreamToolText(allText);
+              if (fixed) {
+                out = Buffer.from(fixed);
+                log(`repaired a text tool call (stream) for ${model || "-"}`);
+              }
+            }
+            log(`buffered stream committed for ${model || "-"} (${out.length} bytes)`);
+            res.writeHead(status, hdrs);
+            res.end(out);
+            return finish({ done: true, status, bytes: out.length, tail, usage: readUsage?.(), timing: timing2() });
+          }
+          // Forward the real upstream error body when there is one, so the
+          // caller logs and surfaces the actual cause instead of a bare 502.
+          const errBody = errLine
+            ? (() => {
+                const raw = errLine[1].trim();
+                try { return JSON.stringify(JSON.parse(raw)); }
+                catch { return JSON.stringify({ error: { type: "api_error", message: raw.slice(0, 300) } }); }
+              })()
+            : "";
+          log(`stream ${errBody ? "in-band error" : "interrupted"} for ${model || "-"} (finish=${sawFinish} done=${sawDone}, ${bufSize} bytes)${errBody ? ` :: ${errBody.slice(0, 300)}` : ""}; retrying the same body`);
+          return finish({ serverError: true, status: 502, headers: rawRes.headers, text: errBody });
+        }
         if (!res.headersSent) { res.writeHead(status, hdrs); res.end(); }
         finish({ done: true, status, bytes: respBytes, tail, usage: readUsage?.(), timing: timing2() });
       });
+      if (buffering) return;
       if (status === 200 && opts.retry5xx) {
         // The upstream can reset after its headers; commit the downstream response with the first body chunk.
         upRes.once("data", (first) => {
@@ -2706,6 +2993,70 @@ function dropEffort(body) {
   delete json.output_config.effort;
   if (Object.keys(json.output_config).length === 0) delete json.output_config;
   return Buffer.from(JSON.stringify(json), "utf8");
+}
+
+// KLYAPI body normalization: expose the bare model id, strip assistant-message
+// reasoning fields, and clamp reasoning_effort to the gateway's whitelist.
+// "max" keeps its intent by becoming "xhigh"; other unknown values are dropped
+// so the provider default applies.
+function prepareKlyBody(bodyBuf) {
+  try {
+    const json = JSON.parse(bodyBuf.toString("utf8"));
+    if (typeof json.model === "string" && json.model.startsWith(KLY_PREFIX)) {
+      json.model = json.model.slice(KLY_PREFIX.length);
+    }
+    if (Array.isArray(json.messages)) {
+      for (const m of json.messages) {
+        if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+        for (const k of ["reasoning", "reasoning_content", "reasoning_text"]) delete m[k];
+      }
+    }
+    if (json.reasoning_effort != null && !KLY_EFFORTS.has(json.reasoning_effort)) {
+      if (json.reasoning_effort === "max") json.reasoning_effort = "xhigh";
+      else delete json.reasoning_effort;
+    }
+    // KLYAPI validates token usage whenever the client asks for it and kills
+    // the stream with an in-band "Provider did not return valid token usage"
+    // error when its own upstream omits it. Drop the ask: usage is optional in
+    // the protocol and OpenCode estimates tokens without it, while the stream
+    // completes for bodies whose upstream response carries no usage frame.
+    if (json.stream_options) delete json.stream_options;
+    // Diagnosis: rotate the two most recent transformed bodies and headers so
+    // a failing shape can be replayed directly against the upstream.
+    try {
+      for (const [name, prevName] of [[".prism-last-kly-body.json", ".prism-prev-kly-body.json"], [".prism-last-kly-headers.json", ".prism-prev-kly-headers.json"]]) {
+        const cur = path.join(HOME_DIR, name);
+        const prev = path.join(HOME_DIR, prevName);
+        try { fs.renameSync(cur, prev); } catch {}
+      }
+    } catch {}
+    try { fs.writeFileSync(path.join(HOME_DIR, ".prism-last-kly-body.json"), JSON.stringify(json), "utf8"); } catch {}
+    return Buffer.from(JSON.stringify(json), "utf8");
+  } catch { return bodyBuf; }
+}
+
+// KLYAPI retry helpers: on a 400 naming an unsupported assistant-message field
+// or an unknown reasoning_effort, remove the offending part and retry once.
+function dropKlyMessageField(bodyBuf, field) {
+  try {
+    const json = JSON.parse(bodyBuf.toString("utf8"));
+    let changed = false;
+    if (Array.isArray(json.messages)) {
+      for (const m of json.messages) {
+        if (m && typeof m === "object" && !Array.isArray(m) && field in m) { delete m[field]; changed = true; }
+      }
+    }
+    return changed ? Buffer.from(JSON.stringify(json), "utf8") : bodyBuf;
+  } catch { return bodyBuf; }
+}
+
+function dropKlyTopLevelField(bodyBuf, field) {
+  try {
+    const json = JSON.parse(bodyBuf.toString("utf8"));
+    if (!(field in json)) return bodyBuf;
+    delete json[field];
+    return Buffer.from(JSON.stringify(json), "utf8");
+  } catch { return bodyBuf; }
 }
 
 // Text requests stream by default: a client that omits `stream` gets the upstream
