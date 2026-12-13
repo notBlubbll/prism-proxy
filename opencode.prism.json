@@ -1244,8 +1244,50 @@
                         ],
                         "output": [
                             "text"
-                        ]
-                    }
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "none",
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh"
+                            ]
+                        }
+                    },
+                    "variants": [
+                        {
+                            "id": "none",
+                            "settings": {
+                                "reasoningEffort": "none"
+                            }
+                        },
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "medium",
+                            "settings": {
+                                "reasoningEffort": "medium"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
+                            }
+                        }
+                    ]
                 },
                 "gpt-6-luna": {
                     "name": "GPT 6 Luna",
