@@ -1298,48 +1298,9 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true,
-                            "effort": [
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                                "max"
-                            ]
+                            "supported": true
                         }
                     },
-                    "variants": [
-                        {
-                            "id": "low",
-                            "settings": {
-                                "reasoningEffort": "low"
-                            }
-                        },
-                        {
-                            "id": "medium",
-                            "settings": {
-                                "reasoningEffort": "medium"
-                            }
-                        },
-                        {
-                            "id": "high",
-                            "settings": {
-                                "reasoningEffort": "high"
-                            }
-                        },
-                        {
-                            "id": "xhigh",
-                            "settings": {
-                                "reasoningEffort": "xhigh"
-                            }
-                        },
-                        {
-                            "id": "max",
-                            "settings": {
-                                "reasoningEffort": "max"
-                            }
-                        }
-                    ],
                     "compatibility": {
                         "maxTokensField": "max_tokens"
                     }
@@ -1356,48 +1317,9 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true,
-                            "effort": [
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                                "max"
-                            ]
+                            "supported": true
                         }
                     },
-                    "variants": [
-                        {
-                            "id": "low",
-                            "settings": {
-                                "reasoningEffort": "low"
-                            }
-                        },
-                        {
-                            "id": "medium",
-                            "settings": {
-                                "reasoningEffort": "medium"
-                            }
-                        },
-                        {
-                            "id": "high",
-                            "settings": {
-                                "reasoningEffort": "high"
-                            }
-                        },
-                        {
-                            "id": "xhigh",
-                            "settings": {
-                                "reasoningEffort": "xhigh"
-                            }
-                        },
-                        {
-                            "id": "max",
-                            "settings": {
-                                "reasoningEffort": "max"
-                            }
-                        }
-                    ],
                     "compatibility": {
                         "maxTokensField": "max_tokens"
                     }
@@ -1414,48 +1336,9 @@
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true,
-                            "effort": [
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh",
-                                "max"
-                            ]
+                            "supported": true
                         }
                     },
-                    "variants": [
-                        {
-                            "id": "low",
-                            "settings": {
-                                "reasoningEffort": "low"
-                            }
-                        },
-                        {
-                            "id": "medium",
-                            "settings": {
-                                "reasoningEffort": "medium"
-                            }
-                        },
-                        {
-                            "id": "high",
-                            "settings": {
-                                "reasoningEffort": "high"
-                            }
-                        },
-                        {
-                            "id": "xhigh",
-                            "settings": {
-                                "reasoningEffort": "xhigh"
-                            }
-                        },
-                        {
-                            "id": "max",
-                            "settings": {
-                                "reasoningEffort": "max"
-                            }
-                        }
-                    ],
                     "compatibility": {
                         "maxTokensField": "max_tokens"
                     }
