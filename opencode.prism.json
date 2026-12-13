@@ -1435,6 +1435,68 @@
                         "reasoningField": "reasoning_content",
                         "maxTokensField": "max_tokens"
                     }
+                },
+                "gpt-6-astra": {
+                    "name": "GPT-6 Astra",
+                    "package": "@opencode/ai/providers/openai-compatible/responses",
+                    "cost": {
+                        "input": 10,
+                        "output": 50,
+                        "cache": {
+                            "read": 1,
+                            "write": 12.5
+                        }
+                    },
+                    "capabilities": {
+                        "tools": true,
+                        "input": [
+                            "text",
+                            "image",
+                            "pdf"
+                        ],
+                        "output": [
+                            "text"
+                        ],
+                        "reasoning": {
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "medium",
+                                "high",
+                                "xhigh"
+                            ]
+                        }
+                    },
+                    "variants": [
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "medium",
+                            "settings": {
+                                "reasoningEffort": "medium"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
+                            }
+                        }
+                    ],
+                    "limit": {
+                        "context": 1050000,
+                        "output": 128000
+                    }
                 }
             }
         }

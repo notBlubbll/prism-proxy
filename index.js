@@ -94,6 +94,7 @@ const ROOT_MODELS = new Map([
   ["prism/auto", "/chat/completions"], ["prism/auto-human", "/chat/completions"],
   ["prism/auto-jb", "/chat/completions"], ["prism/caveman", "/chat/completions"],
   ["gpt-6.1-terra", "/responses"], ["gpt-6-sol", "/responses"], ["gpt-6-luna", "/responses"],
+  ["gpt-6-astra", "/responses"],
   ["blind/gpt-6.2-sol", "/responses"],
   ["blind/and/slow/claude-fable-5-2", "/chat/completions"], ["blind/and/sometimes/slow/claude-opus-5-5", "/chat/completions"],
   ["blind/claude-opus-5-5", "/chat/completions"],
