@@ -2323,7 +2323,7 @@ async function handle(req, res) {
         imageFallback,
         retry5xx: textRequest,
         signal,
-        isMessages, isImage,
+        isMessages, isImage, isResponses,
         retryEffort: isMessages || isResponses,
         hasTools: Array.isArray(meta.json?.tools) && meta.json.tools.length > 0,
         kly: isKly,
@@ -2693,9 +2693,10 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       // complete accumulated text, so a chunk boundary can never split a
       // frame's markers. PRISM_PROXY_BUFFER=0 restores pipe-as-it-streams.
       const wantsToolRepair = status === 200 && isChat && !!opts.hasTools;
-      const buffering = status === 200 && isChat && (
-        (eventStream && (opts.retry5xx || wantsToolRepair) && (BUFFER_STREAMS || wantsToolRepair)) ||
-        (!eventStream && wantsToolRepair)
+      const buffering = status === 200 && (
+        (isChat && ((eventStream && (opts.retry5xx || wantsToolRepair) && (BUFFER_STREAMS || wantsToolRepair)) ||
+          (!eventStream && wantsToolRepair))) ||
+        (opts.isResponses && eventStream && BUFFER_STREAMS)
       );
       const bufChunks = buffering ? [] : null;
       let bufSize = 0;
@@ -2731,6 +2732,27 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
             return finish({ done: true, status, bytes: out.length, tail, usage: readUsage?.(), timing: timing2() });
           }
           const allText = Buffer.concat(bufChunks).toString("utf8");
+          if (opts.isResponses) {
+            // The gateway reports some quota failures as HTTP 200 with an SSE
+            // error frame. Retry those instead of streaming the text to the
+            // client; a genuine failure gets the usual 5xx retry.
+            const rateLimited = /rate_limit_exceeded|exceeded token rate limit/i.test(allText);
+            const failed = /"type"\s*:\s*"response\.failed"/.test(allText) || /^event:\s*error\b/m.test(allText);
+            const completed = /"type"\s*:\s*"response\.completed"/.test(allText);
+            if (rateLimited) {
+              log(`upstream rate limit in-band (responses) for ${model || "-"}; retrying the same body`);
+              return finish({ retry: true, status: 429, headers: rawRes.headers, text: "" });
+            }
+            if (completed && !failed) {
+              const out = Buffer.concat(bufChunks);
+              log(`buffered responses stream committed for ${model || "-"} (${out.length} bytes)`);
+              res.writeHead(status, hdrs);
+              res.end(out);
+              return finish({ done: true, status, bytes: out.length, tail, usage: readUsage?.(), timing: timing2() });
+            }
+            log(`responses stream failed for ${model || "-"} (${bufSize} bytes); retrying the same body`);
+            return finish({ serverError: true, status: 502, headers: rawRes.headers, text: "" });
+          }
           const sawFinish = /"finish_reason"\s*:\s*"(?!null)/.test(allText);
           const sawDone = /\[DONE\]/.test(allText);
           // An in-band SSE error frame (data: {"error":...}) after the content
