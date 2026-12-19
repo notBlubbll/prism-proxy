@@ -254,3 +254,96 @@ test("limits RPC reads a 200 /limits body and falls back to local figures when i
   assert.equal(local.upstream.ok, false);
   assert.ok(local.windows.fiveHour.percent.cost != null, "local estimates remain available as a fallback");
 });
+
+test("limits RPC reads the gateway's /usage rate_limits list (all windows and metrics)", async (t) => {
+  const upstream = await startLimitsUpstream(t, (req, res) => {
+    if (req.url === "/v1/usage") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        paid: false,
+        unlimited: true,
+        rate_limits: {
+          source: "group",
+          limits: [
+            { metric: "requests", window: "minute", limit: 80, used: 8, reset_in: 9 },
+            { metric: "requests", window: "week", limit: 40000, used: 3582, reset_in: 97449 },
+            { metric: "input_tokens", window: "5h", limit: 100000000, used: 914343, reset_in: 249 },
+            { metric: "cache_creation_tokens", window: "5h", limit: 120000000, used: 500, reset_in: 249 },
+            { metric: "cache_read_tokens", window: "5h", limit: 1200000000, used: 128512, reset_in: 249 },
+            { metric: "output_tokens", window: "5h", limit: 24000000, used: 9517, reset_in: 249 },
+            { metric: "cost_usd", window: "5h", limit: 80, used: 1.355368, reset_in: 249 },
+            { metric: "cost_usd", window: "week", limit: 600, used: 162.357622, reset_in: 97449 },
+          ],
+        },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const { impl } = await loadProxyModule(t, { upstream });
+  const report = await impl.limits({});
+  assert.equal(report.source, "upstream");
+  assert.equal(report.windows.minute.caps.requests, 80);
+  assert.equal(report.windows.minute.used.requests, 8);
+  assert.equal(report.windows.minute.resetInSec, 9);
+  assert.equal(report.windows.fiveHour.caps.input, 100000000);
+  assert.equal(report.windows.fiveHour.caps.cacheWrite, 120000000);
+  assert.equal(report.windows.fiveHour.used.cacheWrite, 500);
+  assert.equal(report.windows.fiveHour.caps.cacheRead, 1200000000);
+  assert.equal(report.windows.fiveHour.caps.output, 24000000);
+  assert.equal(report.windows.fiveHour.caps.cost, 80);
+  assert.equal(report.windows.fiveHour.used.cost, 1.355368);
+  assert.equal(report.windows.fiveHour.percent.cost, 1.69);
+  assert.equal(report.windows.week.caps.cost, 600, "the gateway's weekly cost cap wins over the $300 default");
+  assert.equal(report.windows.week.caps.requests, 40000);
+  assert.equal(report.windows.week.used.requests, 3582);
+});
+
+test("a completed proxy request refreshes cached plan limits instead of waiting for the TTL", async (t) => {
+  let limitsCalls = 0;
+  let gatewayUsed = 10;
+  const upstream = await startLimitsUpstream(t, (req, res) => {
+    if (req.url === "/v1/limits") {
+      limitsCalls += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ limits: [{ metric: "cost_usd", window: "5h", amount: 80, used: gatewayUsed }] }));
+      return;
+    }
+    if (req.url === "/v1/chat/completions") {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 0 } },
+        }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const { impl } = await loadProxyModule(t, { upstream });
+  const first = await impl.limits({});
+  assert.equal(first.windows.fiveHour.used.cost, 10);
+  assert.equal(limitsCalls, 1);
+
+  // A second read immediately is served from the cache.
+  const cached = await impl.limits({});
+  assert.equal(cached.windows.fiveHour.used.cost, 10);
+  assert.equal(limitsCalls, 1);
+
+  // A completed proxy request invalidates that cache.
+  const port = globalThis.__prismProxyServer.address().port;
+  const reply = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "z/glm-5.4", stream: false, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(reply.status, 200);
+  await reply.text();
+
+  gatewayUsed = 25;
+  const after = await impl.limits({});
+  assert.equal(after.windows.fiveHour.used.cost, 25, "the next read shows the gateway's updated usage");
+  assert.ok(limitsCalls >= 2, "the cache was refreshed by the completed request");
+});

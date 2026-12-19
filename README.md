@@ -170,7 +170,7 @@ Management routes that change state or return secrets require the
 - `GET /healthz` -> `prism-proxy OK`
 - `GET /status` -> limits, queue, per-model counters, key slots, global window
 - `GET /usage` -> 24u / 24h / 7d / 30d / all windows
-- `GET /limits` -> plan quota progress: minute, 5-hour and week windows (requests, input, cache write/read, output, cost), with caps and reset times. It fetches the gateway's own `/limits` endpoint (cached briefly) and overlays its figures, including a 429 cost/token limit response; local usage records are the fallback when that endpoint is unreachable.
+- `GET /limits` -> plan quota progress: minute, 5-hour and week windows (requests, input, cache write/read, output, cost), with caps and reset times. It fetches the gateway's own `/usage` rate-limit list (falling back to `/limits` for older gateways, including a 429 cost/token limit response), refreshes after each completed request, and overlays its figures; local usage records are the fallback when neither endpoint is reachable.
 - `GET /keys` -> masked pool and session pins
 - `POST /keys` with `x-prism-admin: 1` -> add, set, remove, pin
 - `GET /keys/reveal?slot=1` with `x-prism-admin: 1` -> full key, loopback only, no `Origin` header
