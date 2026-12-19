@@ -1459,23 +1459,62 @@
                     }
                 },
                 "z/glm-5.4": {
-                    "name": "GLM 5.4",
+                    "name": "GLM-5.4",
                     "package": "@opencode/ai/providers/openai-compatible",
+                    "cost": {
+                        "input": 1.4,
+                        "output": 4.4,
+                        "cache": {
+                            "read": 0.26
+                        }
+                    },
                     "capabilities": {
                         "tools": true,
                         "input": [
-                            "text"
+                            "text",
+                            "image",
+                            "video",
+                            "pdf"
                         ],
                         "output": [
                             "text"
                         ],
                         "reasoning": {
-                            "supported": true
+                            "supported": true,
+                            "effort": [
+                                "low",
+                                "high",
+                                "max"
+                            ]
                         }
                     },
+                    "variants": [
+                        {
+                            "id": "low",
+                            "settings": {
+                                "reasoningEffort": "low"
+                            }
+                        },
+                        {
+                            "id": "high",
+                            "settings": {
+                                "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "max",
+                            "settings": {
+                                "reasoningEffort": "max"
+                            }
+                        }
+                    ],
                     "compatibility": {
                         "reasoningField": "reasoning_content",
                         "maxTokensField": "max_tokens"
+                    },
+                    "limit": {
+                        "context": 1000000,
+                        "output": 131072
                     }
                 },
                 "gpt-6-astra": {
