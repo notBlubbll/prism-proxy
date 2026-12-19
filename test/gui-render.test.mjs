@@ -148,7 +148,7 @@ test("the first draw shows a loading card and asks the proxy for data", async ()
 test("a loaded page shows every section with real numbers and valid widgets", async () => {
   const app = await loaded();
   const text = texts(app.tree);
-  for (const expected of ["Tokens by model", "Over time", "Models", "Limits", "11k tokens", "Cache hit 97.20%", "GLM 5.4", "GPT-6 Sol", "peak 500", "This minute", "5 hours", "Requests / min", "38%"]) {
+  for (const expected of ["Tokens by model", "Over time", "Models", "Limits", "11k tokens", "Cache hit 97.20%", "GLM 5.4", "GPT-6 Sol", "peak 500", "5 hours", "Requests / min", "38%"]) {
     assert.ok(text.includes(expected), `the page shows "${expected}"`);
   }
   validate(app.tree, "loaded page");

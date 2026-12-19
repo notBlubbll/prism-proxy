@@ -17,9 +17,11 @@ function header(env, view, v) {
   const state = env.state;
   const hero = v.hero;
   const total = v.totals.input + v.totals.output;
-  const plan = hero.pct != null ? v.planRows.find((r) => r.id === hero.window) : null;
+  const plan = hero.pct != null
+    ? (v.planRows.find((r) => r.id === hero.window) || (hero.window === "minute" ? v.rateRows.find((r) => r.id === "rpm") : null))
+    : null;
   const heroHelp = plan
-    ? `${fmt.fmtPct(Math.min(100, hero.pct))} of your ${QUOTA_NAMES[hero.window] || plan.label} quota used (${plan.fieldLabel}). Resets in ${fmt.fmtCountdown(plan.resetSec)}.`
+    ? `${fmt.fmtPct(Math.min(100, hero.pct))} of your ${QUOTA_NAMES[hero.window] || plan.label} quota used (${plan.fieldLabel || "requests"}). Resets in ${fmt.fmtCountdown(plan.resetSec)}.`
     : "Tokens sent and received in this window. The proxy reports no plan quota.";
   const hasPct = hero.pct != null;
   // With a plan percentage the ring leads; without one the token count does,

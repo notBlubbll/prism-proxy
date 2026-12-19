@@ -121,21 +121,27 @@ test("the chart spans the retained month for the All window", () => {
 test("plan windows become one limit row each, naming their busiest quota", () => {
   const view = buildView(base);
   assert.deepEqual(view.planRows.map((r) => [r.id, r.label, r.pct, r.field]), [
-    ["minute", "This minute", 12.5, "requests"],
     ["fiveHour", "5 hours", 38.2, "input"],
     ["week", "This week", 5, "cost"],
   ]);
-  assert.equal(view.planRows[1].valueText, "19M", "token amounts follow the same short format as the rest of the tab");
-  assert.equal(view.planRows[1].capText, "50M");
-  assert.equal(view.planRows[1].resetSec, 7200);
+  assert.equal(view.planRows[0].valueText, "19M", "token amounts follow the same short format as the rest of the tab");
+  assert.equal(view.planRows[0].capText, "50M");
+  assert.equal(view.planRows[0].resetSec, 7200);
+  assert.equal(view.planRows.some((r) => r.id === "minute"), false, "the minute window is shown once, as the Requests / min row");
 });
 
-test("rate limits with a cap become rows and uncapped ones are skipped", () => {
+test("the minute plan row merges into Requests / min, using the gateway's figures", () => {
   const view = buildView(base);
   assert.deepEqual(view.rateRows, [
-    { id: "rpm", label: "Requests / min", pct: 3.75, valueText: "3", capText: "80", resetSec: 60 },
+    { id: "rpm", label: "Requests / min", pct: 12.5, valueText: "5", capText: "40", resetSec: 30 },
     { id: "tpd", label: "Tokens / day", pct: 25, valueText: "250k", capText: "1M", resetSec: 86400 },
   ]);
+});
+
+test("a minute plan row stays visible when there is no status to merge it into", () => {
+  const view = buildView({ ...base, status: null });
+  assert.deepEqual(view.planRows.map((r) => r.id), ["minute", "fiveHour", "week"]);
+  assert.deepEqual(view.rateRows, []);
 });
 
 test("RPM comes from status.globalLimits even before any live limiter snapshot exists", () => {

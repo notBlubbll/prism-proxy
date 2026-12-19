@@ -215,7 +215,23 @@ function buildView({ usage, status, limits, series, win = "24h", timeMode = "tok
   }
   if (rest > 0) tileItems.push({ id: "__other", label: "Other models", family: "other", value: rest, share: sum > 0 ? rest / sum : 0 });
 
-  const plans = planRows(limits);
+  let plans = planRows(limits);
+  const rates = rateRows(status);
+  // The gateway reports the per-minute request cap as a plan window ("This
+  // minute") and the proxy reports it as a rate limit ("Requests / min").
+  // Show it once, as the rate-limit row, using the gateway's figures when it
+  // has them.
+  const minutePlan = plans.find((r) => r.id === "minute" && r.field === "requests");
+  if (minutePlan) {
+    const rpm = rates.find((r) => r.id === "rpm");
+    if (rpm) {
+      rpm.pct = minutePlan.pct;
+      rpm.valueText = minutePlan.valueText;
+      rpm.capText = minutePlan.capText;
+      rpm.resetSec = minutePlan.resetSec;
+      plans = plans.filter((r) => r !== minutePlan);
+    }
+  }
   const bins = binsOf(series, win, timeMode, cols);
   return {
     win,
@@ -228,7 +244,7 @@ function buildView({ usage, status, limits, series, win = "24h", timeMode = "tok
     bins,
     seriesWindow: bins.window,
     planRows: plans,
-    rateRows: rateRows(status),
+    rateRows: rates,
     limitsAvailable: plans.length > 0,
   };
 }
