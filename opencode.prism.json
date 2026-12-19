@@ -1484,6 +1484,7 @@
                             "effort": [
                                 "low",
                                 "high",
+                                "xhigh",
                                 "max"
                             ]
                         }
@@ -1499,6 +1500,12 @@
                             "id": "high",
                             "settings": {
                                 "reasoningEffort": "high"
+                            }
+                        },
+                        {
+                            "id": "xhigh",
+                            "settings": {
+                                "reasoningEffort": "xhigh"
                             }
                         },
                         {
