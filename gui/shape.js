@@ -65,16 +65,39 @@ function planRows(limits) {
   return rows;
 }
 
+// Rate-limit rows. The proxy reports the configured caps as strings in
+// `status.globalLimits` ("80/60s"; "off" when uncapped) and per-key live
+// snapshots under `status.global` (often empty until a request passes through).
+// Use the config so RPM/TPM/day rows stay visible even with no snapshot yet.
 function rateRows(status) {
-  const global = status && status.global;
-  if (!global || typeof global !== "object") return [];
-  const first = Object.values(global).find((v) => v && typeof v === "object");
-  if (!first) return [];
   const rows = [];
   const add = (id, label, used, cap, resetSec, tokens) => {
     if (!(cap > 0)) return;
     rows.push({ id, label, pct: +((used / cap) * 100).toFixed(2), valueText: tokens ? fmtTokens(used) : String(Math.round(used)), capText: tokens ? fmtTokens(cap) : String(Math.round(cap)), resetSec });
   };
+  const cfg = status && status.globalLimits;
+  const global = status && status.global && typeof status.global === "object" ? status.global : {};
+  const snapshots = Object.values(global).filter((v) => v && typeof v === "object");
+  if (cfg && typeof cfg === "object") {
+    const sum = (field) => snapshots.reduce((n, s) => n + num(s[field]), 0);
+    const specs = [
+      ["rpm", "Requests / min", cfg.requests, "used", false],
+      ["tpm", "Tokens / min", cfg.tokens, "tokensUsed", true],
+      ["tpd", "Tokens / day", cfg.tokensPerDay, "dayTokensUsed", true],
+    ];
+    for (const [id, label, raw, field, tokens] of specs) {
+      if (!raw || raw === "off") continue;
+      const m = String(raw).match(/^(\d+)\/(\d+(?:\.\d+)?)(s|h)$/);
+      if (!m) continue;
+      const cap = Number(m[1]);
+      const resetSec = Math.round(Number(m[2]) * (m[3] === "h" ? 3600 : 1));
+      add(id, label, sum(field), cap, resetSec, tokens);
+    }
+    return rows;
+  }
+  // Older/synthetic status without globalLimits: derive rows from the first snapshot.
+  const first = snapshots[0];
+  if (!first) return [];
   add("rpm", "Requests / min", num(first.used), num(first.max), 60, false);
   add("tpm", "Tokens / min", num(first.tokensUsed), num(first.tokenMax), 60, true);
   add("tpd", "Tokens / day", num(first.dayTokensUsed), num(first.dayMax), 86400, true);

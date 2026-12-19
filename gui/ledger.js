@@ -144,7 +144,11 @@ function buildLimits(env, view, pal, v, innerW) {
       ui.icon(iconName, { size: 13, color: pct >= 80 ? fill : "icon-weak" }),
       ui.text(label, { ...LINE, color: "text-chrome", truncate: true, shrink: true, minW: 0, grow: 1 }),
       miniBar(barW, Math.round((Math.max(0, Math.min(1, pct / 100))) * barW), fill),
-      rText(`${valueText} / ${capText}`, 88, { ...LINE_MED, tabular: true, color: "text-chrome", noWrap: true }),
+      // Let the value keep its natural width: a fixed column clipped "$80.23 / $80.00"
+      // into the bar beside it. minW keeps the rows' bars aligned for shorter figures.
+      ui.row({ justify: "end", align: "center", shrink: false, minW: innerW >= 380 ? 104 : 86 }, [
+        ui.text(`${valueText} / ${capText}`, { ...LINE_MED, tabular: true, color: "text-chrome", noWrap: true }),
+      ]),
       rText(fmt.fmtPct(pct), 40, { ...MICRO, tabular: true, color: "text-faint", noWrap: true }),
     ]));
   };

@@ -172,3 +172,85 @@ test("series RPC bins a window's requests by time", async (t) => {
   assert.equal(out.bins[3].model, "gpt-6-sol");
   assert.equal(await impl.series({ window: "nope" }), null, "an unknown window yields null instead of throwing");
 });
+
+async function startLimitsUpstream(t, handler) {
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  return `http://127.0.0.1:${server.address().port}/v1`;
+}
+
+test("limits RPC overlays the gateway's GET /limits figures (429 with error.limit)", async (t) => {
+  let calls = 0;
+  const upstream = await startLimitsUpstream(t, (req, res) => {
+    if (req.url === "/v1/limits") {
+      calls += 1;
+      res.writeHead(429, {
+        "content-type": "application/json",
+        "retry-after": "5318",
+        "x-ratelimit-limit": "80.0",
+        "x-ratelimit-metric": "cost_usd",
+        "x-ratelimit-window": "5h",
+      });
+      res.end(JSON.stringify({
+        type: "error",
+        error: {
+          type: "rate_limit_error",
+          message: "Cost limit exceeded: $80.00 per 5h for this API key. Retry in 5318s.",
+          limit: { metric: "cost_usd", window: "5h", amount: 80.0, used: 80.23084 },
+        },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const { impl } = await loadProxyModule(t, { upstream });
+  const report = await impl.limits({});
+  const five = report.windows.fiveHour;
+  assert.equal(report.source, "upstream");
+  assert.equal(report.upstream.ok, true);
+  assert.equal(five.used.cost, 80.23084, "the gateway's used cost replaces the local estimate");
+  assert.equal(five.caps.cost, 80, "the gateway's cap replaces the $40 default");
+  assert.equal(five.percent.cost, 100.29, "so the panel shows the real over-limit percentage");
+  assert.equal(five.resetInSec, 5318, "the gateway's reset time is used");
+  assert.equal(five.exceeded, true);
+  const again = await impl.limits({});
+  assert.equal(again.windows.fiveHour.used.cost, 80.23084);
+  assert.equal(calls, 1, "a second read within the cache window does not hit /limits again");
+});
+
+test("limits RPC reads a 200 /limits body and falls back to local figures when it fails", async (t) => {
+  let status = 200;
+  const upstream = await startLimitsUpstream(t, (req, res) => {
+    if (req.url === "/v1/limits") {
+      res.writeHead(status, { "content-type": "application/json" });
+      if (status === 200) {
+        res.end(JSON.stringify({ limits: [{ metric: "cost_usd", window: "5h", amount: 80, used: 20 }] }));
+      } else {
+        res.end(JSON.stringify({ type: "error", error: { message: "boom" } }));
+      }
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const { impl } = await loadProxyModule(t, { upstream });
+  const ok = await impl.limits({});
+  assert.equal(ok.source, "upstream");
+  assert.equal(ok.windows.fiveHour.used.cost, 20);
+  assert.equal(ok.windows.fiveHour.caps.cost, 80);
+  assert.equal(ok.windows.fiveHour.percent.cost, 25);
+
+  // A new gateway URL starts with a fresh cache; its failing /limits must not
+  // stop the RPC from answering with the local plan tracker.
+  const failing = await startLimitsUpstream(t, (req, res) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ type: "error", error: { message: "boom" } }));
+  });
+  status = 500;
+  const second = await loadProxyModule(t, { upstream: failing });
+  const local = await second.impl.limits({});
+  assert.equal(local.source, "local");
+  assert.equal(local.upstream.ok, false);
+  assert.ok(local.windows.fiveHour.percent.cost != null, "local estimates remain available as a fallback");
+});

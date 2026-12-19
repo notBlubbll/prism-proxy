@@ -746,8 +746,184 @@ function sumPlanWindow(records, start, end) {
   return acc;
 }
 
-function limitsReport() {
-  pruneUsage();
+// Plan-limit overlay from the gateway's own GET /limits. The gateway answers
+// 200 with limit objects while a window has room, and 429 with the same object
+// in error.limit when one is exceeded:
+//   {"error":{"limit":{"metric":"cost_usd","window":"5h","amount":80,"used":80.23}}}
+// with x-ratelimit-limit/metric/window and retry-after headers. The local
+// tracker below stays as the fallback when that endpoint is unreachable.
+const UPSTREAM_PLAN_LIMITS_TTL_MS = 30_000;
+const UPSTREAM_PLAN_LIMITS_TIMEOUT_MS = 6000;
+
+function normalizePlanLimitWindow(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "1m" || s === "60s" || s === "minute" || s === "1min") return "minute";
+  if (s === "5h" || s === "5hr" || s === "5hrs" || s === "5hour" || s === "5hours") return "fiveHour";
+  if (s === "7d" || s === "1w" || s === "week" || s === "weekly") return "week";
+  return null;
+}
+
+function normalizePlanLimitMetric(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "cost" || s === "cost_usd" || s === "usd" || s === "spend" || s === "spend_usd") return "cost";
+  if (/request|rpm/.test(s)) return "requests";
+  if (/cache.*write/.test(s)) return "cacheWrite";
+  if (/cache.*read|cached/.test(s)) return "cacheRead";
+  if (/input|prompt/.test(s)) return "input";
+  if (/output|completion/.test(s)) return "output";
+  return null;
+}
+
+// Collects every {metric, window, amount, used} object in a /limits body,
+// however the gateway nests it (top level, `limits` array, `error.limit`).
+function collectPlanLimitObjects(value, out, depth = 0) {
+  if (!value || depth > 5) return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectPlanLimitObjects(item, out, depth + 1);
+    return;
+  }
+  if (typeof value !== "object") return;
+  if (typeof value.metric === "string" && value.window != null && (value.amount != null || value.limit != null)) {
+    out.push(value);
+    return;
+  }
+  for (const key of ["error", "limit", "limits", "data", "windows", "quota", "quotas"]) {
+    if (key in value) collectPlanLimitObjects(value[key], out, depth + 1);
+  }
+}
+
+function parseLimitRetrySeconds(headers, text) {
+  const header = headers?.get?.("retry-after");
+  if (header && /^\d+(?:\.\d+)?$/.test(header.trim())) return Math.max(0, Math.round(Number(header)));
+  const m = String(text || "").match(/Retry in\s+(\d+(?:\.\d+)?)\s*s/i);
+  return m ? Math.max(0, Math.round(Number(m[1]))) : null;
+}
+
+function upstreamPlanLimitsUrl(gw) {
+  try {
+    const base = gw?.upstream instanceof URL ? gw.upstream : new URL(String(gw?.upstream || ""));
+    const path = base.pathname.replace(/\/$/, "");
+    const target = path.endsWith("/limits") ? path : `${path}/limits`;
+    return new URL(target, base);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchPlanLimitsForKeys(url, keys) {
+  const results = await Promise.all(keys.map(async (key) => {
+    try {
+      const headers = { accept: "application/json" };
+      if (key) headers.authorization = /^Bearer\s+/i.test(key) ? key : `Bearer ${key}`;
+      const res = await fetch(url, { headers, redirect: "follow", signal: AbortSignal.timeout(UPSTREAM_PLAN_LIMITS_TIMEOUT_MS) });
+      const text = await res.text();
+      let body = null;
+      try { body = JSON.parse(text); } catch {}
+      if (res.status === 401 || res.status === 403) return { ok: false, error: `HTTP ${res.status}` };
+      if (!res.ok && res.status !== 429) return { ok: false, error: `HTTP ${res.status}: ${text.replace(/\s+/g, " ").slice(0, 160)}` };
+
+      const raw = [];
+      if (body) collectPlanLimitObjects(body, raw);
+      const retrySec = parseLimitRetrySeconds(res.headers, text);
+      const hMetric = res.headers.get("x-ratelimit-metric");
+      const hWindow = res.headers.get("x-ratelimit-window");
+      const hLimit = res.headers.get("x-ratelimit-limit");
+      const hRemaining = res.headers.get("x-ratelimit-remaining");
+      if (raw.length === 0 && hMetric && hWindow && hLimit != null) {
+        const remaining = Number(hRemaining);
+        raw.push({
+          metric: hMetric,
+          window: hWindow,
+          amount: Number(hLimit),
+          used: hRemaining != null && hRemaining !== "" && Number.isFinite(remaining) ? Number(hLimit) - remaining : null,
+        });
+      }
+      const limits = [];
+      for (const item of raw) {
+        const window = normalizePlanLimitWindow(item.window);
+        const metric = normalizePlanLimitMetric(item.metric);
+        const amount = Number(item.amount ?? item.limit ?? item.cap);
+        let used = Number(item.used ?? item.current ?? item.consumed);
+        if (!Number.isFinite(used) && item.remaining != null) {
+          const rem = Number(item.remaining);
+          if (Number.isFinite(rem)) used = amount - rem;
+        }
+        if (!window || !metric || !Number.isFinite(amount) || amount <= 0) continue;
+        const reset = Number(item.retry_in_seconds ?? item.resetInSec ?? item.retryInSec);
+        limits.push({
+          window,
+          metric,
+          amount,
+          used: Number.isFinite(used) ? used : null,
+          resetInSec: Number.isFinite(reset) ? Math.max(0, Math.round(reset)) : retrySec,
+          exceeded: res.status === 429,
+        });
+      }
+      if (limits.length === 0 && !res.ok) return { ok: false, error: `HTTP ${res.status} without limit details` };
+      return { ok: true, limits };
+    } catch (e) {
+      return { ok: false, error: e?.message || "failed to reach upstream /limits" };
+    }
+  }));
+
+  const merged = new Map();
+  let okCount = 0;
+  let lastError = null;
+  for (const result of results) {
+    if (!result.ok) { lastError = result.error; continue; }
+    okCount += 1;
+    for (const lim of result.limits) {
+      const id = `${lim.window}|${lim.metric}`;
+      const cur = merged.get(id);
+      if (!cur) {
+        merged.set(id, { ...lim, resetInSec: lim.resetInSec ?? null });
+        continue;
+      }
+      cur.amount += lim.amount;
+      cur.used = cur.used != null && lim.used != null ? cur.used + lim.used : (cur.used ?? lim.used);
+      cur.exceeded = cur.exceeded || lim.exceeded;
+      if (lim.resetInSec != null) cur.resetInSec = cur.resetInSec == null ? lim.resetInSec : Math.max(cur.resetInSec, lim.resetInSec);
+    }
+  }
+  if (okCount === 0) return { ok: false, error: lastError || "failed to reach upstream /limits" };
+  return { ok: true, limits: [...merged.values()], fetchedAt: Date.now() };
+}
+
+async function getUpstreamPlanLimits(gw) {
+  const target = normalizeGatewayArg(gw);
+  const url = upstreamPlanLimitsUrl(target);
+  if (!url) return { ok: false, error: "no upstream URL" };
+  if (!target.keysLoaded && !target.keyPool.length) loadKeys(target);
+  const keys = (target.keyPool || []).filter(keyEnabled).map(keyValue).filter(Boolean);
+  if (keys.length === 0 && target.authState?.lastAuthHeader) {
+    keys.push(String(target.authState.lastAuthHeader).replace(/^Bearer\s+/i, ""));
+  }
+  if (keys.length === 0) return { ok: false, error: "no enabled API key" };
+  const keySig = keys.map((k) => `${k.length}:${k.slice(-4)}`).join(",");
+  const now = Date.now();
+  const cached = target.__planLimitsCache;
+  if (cached && cached.url === url.href && cached.keySig === keySig && now - cached.at < UPSTREAM_PLAN_LIMITS_TTL_MS) return cached.result;
+  if (target.__planLimitsPending) return target.__planLimitsPending;
+
+  const pending = fetchPlanLimitsForKeys(url, keys).then((result) => {
+    const prev = target.__planLimitsCache;
+    if (!result.ok && prev && prev.url === url.href && prev.keySig === keySig && prev.result?.ok) {
+      // Keep the last good gateway figures rather than regressing to local estimates.
+      return { ...prev.result, stale: true, error: result.error };
+    }
+    target.__planLimitsCache = { at: Date.now(), url: url.href, keySig, result };
+    return result;
+  }).finally(() => {
+    if (target.__planLimitsPending === pending) target.__planLimitsPending = null;
+  });
+  target.__planLimitsPending = pending;
+  return pending;
+}
+
+async function limitsReport(gw = null) {
+  const target = normalizeGatewayArg(gw);
+  pruneUsage(target);
+  const { store } = usageStoreFor(target);
   const now = Date.now();
   const windows = {
     minute: minuteWindow(now),
@@ -759,8 +935,8 @@ function limitsReport() {
   }
   const out = { updated: now, plan: PLAN_LIMITS, planStart: PLAN_START || null, windows: {} };
   for (const [name, w] of Object.entries(windows)) {
-    const used = sumPlanWindow(usage.records, w.start, w.end);
-    const caps = PLAN_LIMITS[name] || {};
+    const used = sumPlanWindow(store.records, w.start, w.end);
+    const caps = { ...(PLAN_LIMITS[name] || {}) };
     const percent = {};
     for (const [field, cap] of Object.entries(caps)) {
       if (!cap) continue;
@@ -775,6 +951,22 @@ function limitsReport() {
       percent,
     };
   }
+
+  const upstream = await getUpstreamPlanLimits(target);
+  if (upstream.ok) {
+    for (const lim of upstream.limits) {
+      const w = out.windows[lim.window];
+      if (!w) continue;
+      if (lim.amount > 0) w.caps[lim.metric] = +lim.amount.toFixed(6);
+      if (lim.used != null) w.used[lim.metric] = +lim.used.toFixed(6);
+      const cap = w.caps[lim.metric];
+      if (cap > 0) w.percent[lim.metric] = +(((w.used[lim.metric] || 0) / cap) * 100).toFixed(2);
+      if (lim.resetInSec != null) w.resetInSec = Math.max(0, Math.round(lim.resetInSec));
+      if (lim.exceeded) w.exceeded = true;
+    }
+  }
+  out.source = upstream.ok ? "upstream" : "local";
+  out.upstream = { ok: !!upstream.ok, fetchedAt: upstream.fetchedAt || null, error: upstream.error || null, stale: !!upstream.stale || false };
   return out;
 }
 
@@ -3294,7 +3486,7 @@ async function handle(req, res) {
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/limits") {
-    return send(res, 200, "application/json", JSON.stringify(limitsReport(), null, 2) + "\n",
+    return send(res, 200, "application/json", JSON.stringify(await limitsReport(gw), null, 2) + "\n",
       { "cache-control": "no-store", "access-control-allow-origin": "*" });
   }
   if (req.method === "GET" && url.pathname === "/status") {
@@ -4891,7 +5083,9 @@ export default {
     // reload must refresh the reporters instead of keeping the old closures.
     // v5: adds seriesReport (and the plan-limits reporter), so a reload from an
     // older bundle serves the new RPC methods instead of throwing.
-    const REPORTERS_VERSION = 5;
+    // v6: limitsReport awaits the gateway's GET /limits and overlays its
+    // figures, so a reload must replace the older local-only reporter.
+    const REPORTERS_VERSION = 6;
     if (!globalThis.__prismReporters || (globalThis.__prismReporters.version || 0) < REPORTERS_VERSION) {
       globalThis.__prismReporters = {
         version: REPORTERS_VERSION,
@@ -4930,7 +5124,7 @@ export default {
           },
           usage: async (input) => jsonSafe(reporters.usageReport(input?.gateway)),
           status: async (input) => jsonSafe(reporters.statusReport(input?.gateway)),
-          limits: async () => jsonSafe(reporters.limitsReport()),
+          limits: async (input) => jsonSafe(await reporters.limitsReport(input?.gateway)),
           series: async (input) => jsonSafe(reporters.seriesReport(input?.gateway, input?.window, input?.bins)),
           keysList: async (input) => {
             try { return jsonSafe(reporters.keysReport(input?.gateway)); }

@@ -137,3 +137,24 @@ test("rate limits with a cap become rows and uncapped ones are skipped", () => {
     { id: "tpd", label: "Tokens / day", pct: 25, valueText: "250k", capText: "1M", resetSec: 86400 },
   ]);
 });
+
+test("RPM comes from status.globalLimits even before any live limiter snapshot exists", () => {
+  const view = buildView({
+    ...base,
+    limits: null,
+    status: { globalLimits: { requests: "80/60s", tokens: "off", tokensPerDay: "off" }, global: {} },
+  });
+  assert.deepEqual(view.rateRows, [{ id: "rpm", label: "Requests / min", pct: 0, valueText: "0", capText: "80", resetSec: 60 }]);
+});
+
+test("rate limits sum live snapshots across key slots", () => {
+  const view = buildView({
+    ...base,
+    limits: null,
+    status: {
+      globalLimits: { requests: "160/60s", tokens: "off", tokensPerDay: "off" },
+      global: { "global|1": { used: 5, max: 80 }, "global|2": { used: 7, max: 80 } },
+    },
+  });
+  assert.deepEqual(view.rateRows, [{ id: "rpm", label: "Requests / min", pct: 7.5, valueText: "12", capText: "160", resetSec: 60 }]);
+});
