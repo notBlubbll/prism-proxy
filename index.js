@@ -678,9 +678,9 @@ function seriesReport(gw, windowName = "24h", binCount = 36) {
 // starting Monday 00:00Z. Override any cap with PRISM_PROXY_PLAN (JSON, same
 // shape) without editing this file.
 const PLAN_LIMITS_DEFAULT = {
-  minute: { requests: 40 },
-  fiveHour: { input: 50e6, cacheWrite: 60e6, cacheRead: 600e6, output: 12e6, cost: 40 },
-  week: { requests: 20000, input: 400e6, cacheWrite: 500e6, cacheRead: 5e9, output: 90e6, cost: 300 },
+  minute: { requests: 80 },
+  fiveHour: { input: 100e6, cacheWrite: 120e6, cacheRead: 1.2e9, output: 24e6, cost: 80 },
+  week: { requests: 40000, input: 800e6, cacheWrite: 1e9, cacheRead: 10e9, output: 180e6, cost: 600 },
 };
 const PLAN_LIMITS = (() => {
   try {
@@ -700,9 +700,9 @@ const DAY = 24 * HOUR;
 // ISO instant that is one of those boundaries; the default is the latest reset
 // seen on the dashboard.
 const FIVE_HOUR_ANCHOR = (() => {
-  const raw = process.env.PRISM_PROXY_PLAN_ANCHOR || "2026-12-12T19:00:00Z";
+  const raw = process.env.PRISM_PROXY_PLAN_ANCHOR || "2026-12-19T16:00:00Z";
   const t = Date.parse(raw);
-  return Number.isFinite(t) ? t : Date.UTC(2026, 11, 12, 19, 0, 0);
+  return Number.isFinite(t) ? t : Date.UTC(2026, 11, 19, 16, 0, 0);
 })();
 // The vendor's weekly quota can start when the plan does, not at the previous
 // Monday. Set this to that instant so older proxy history is not counted.
