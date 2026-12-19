@@ -3,12 +3,12 @@
 export function requestWindow(lim, forecast) {
   if (lim.model !== 'global' || lim.windowMs !== 60000 || lim.max < 30) return { cap: lim.max, target: lim.max };
   const used = lim.stamps.length;
+  const target = Math.min(lim.max, 25);
   const small = forecast > 0 && forecast <= 250000 && lim.tokenMax > 0;
-  const spare = small && lim.tokenSum() + forecast <= lim.tokenMax * 0.8;
-  const burst = used >= 25 && used < 27 && lim.burstCredits > 0 && spare;
-  // At 27 with a credit left the next expiring slot may be usable before 25.
-  const cap = spare && lim.burstCredits > 0 ? 27 : 25;
-  return { cap, target: 25, burst };
+  const spare = small && lim.tokenSum() + forecast <= lim.tokenMax * (lim.paceStart || 0.8);
+  const burst = used >= target && used < lim.max && lim.burstCredits > 0 && spare;
+  const cap = spare && lim.burstCredits > 0 ? lim.max : target;
+  return { cap, target, burst };
 }
 
 // Candidates are the oldest non-paused request of each session. A protected

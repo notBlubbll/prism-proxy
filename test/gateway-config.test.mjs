@@ -15,7 +15,7 @@ test("a minimal gateway gets its defaults filled in", () => {
   assert.equal(g.upstream, "https://claude.c00l.site/doway/v1");
   assert.equal(g.keysFile, null);
   assert.equal(g.keys, null);
-  assert.deepEqual(g.limits, { rpm: 0, tpm: 0, tokensPerDay: 0 });
+  assert.deepEqual(g.limits, { rpm: 0, tpm: 0, tokensPerDay: 0, paceStart: 0 });
   assert.equal(g.models, null);
 });
 
@@ -33,7 +33,7 @@ test("a fully specified gateway keeps every field", () => {
   }]);
   assert.equal(g.label, "Prism usage");
   assert.equal(g.keysFile, "keys.json");
-  assert.deepEqual(g.limits, { rpm: 30, tpm: 10000000, tokensPerDay: 5000000 });
+  assert.deepEqual(g.limits, { rpm: 30, tpm: 10000000, tokensPerDay: 5000000, paceStart: 0 });
   assert.equal(g.models.auto.id, "auto");
   assert.deepEqual(g.models.auto.candidates, [
     { model: "claude-sonnet-5", weight: 10 },
@@ -66,6 +66,19 @@ test("rejects duplicate gateway ids", () => {
 test("rejects a negative or non-numeric limit", () => {
   assert.throws(() => normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { rpm: -1 } }]), /limits\.rpm/);
   assert.throws(() => normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { tpm: "fast" } }]), /limits\.tpm/);
+});
+
+test("rejects an out-of-range paceStart", () => {
+  assert.throws(() => normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { paceStart: -1 } }]), /limits\.paceStart/);
+  assert.throws(() => normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { paceStart: 101 } }]), /limits\.paceStart/);
+  assert.throws(() => normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { paceStart: "fast" } }]), /limits\.paceStart/);
+});
+
+test("paceStart is included in limits and defaults to 0", () => {
+  const [g1] = normalizeGatewayList([{ id: "a", upstream: "http://x/v1" }]);
+  assert.equal(g1.limits.paceStart, 0);
+  const [g2] = normalizeGatewayList([{ id: "a", upstream: "http://x/v1", limits: { paceStart: 80 } }]);
+  assert.equal(g2.limits.paceStart, 80);
 });
 
 test("rejects an empty or missing auto-router candidate list", () => {

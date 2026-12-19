@@ -43,11 +43,17 @@ function normalizeLimits(limits, index) {
       fail(index, `limits.${key} must be a non-negative number or null`);
     }
   }
+  if (src.paceStart != null) {
+    if (typeof src.paceStart !== "number" || !Number.isFinite(src.paceStart) || src.paceStart < 0 || src.paceStart > 100) {
+      fail(index, "limits.paceStart must be a number between 0 and 100");
+    }
+  }
   const out = {
     rpm: Number.isFinite(src.rpm) && src.rpm > 0 ? src.rpm : 0,
     tpm: Number.isFinite(src.tpm) && src.tpm > 0 ? src.tpm : 0,
     // Rolling-window budget, not a calendar-day budget: see README for why.
     tokensPerDay: Number.isFinite(src.tokensPerDay) && src.tokensPerDay > 0 ? src.tokensPerDay : 0,
+    paceStart: Number.isFinite(src.paceStart) && src.paceStart > 0 ? src.paceStart : 0,
   };
   if (src.dayWindowMs != null) {
     if (typeof src.dayWindowMs !== "number" || !Number.isFinite(src.dayWindowMs) || src.dayWindowMs <= 0) {

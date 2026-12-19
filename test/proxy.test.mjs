@@ -25,6 +25,7 @@ async function startProxy(t, handler, limits = {}, clock) {
   await copyFile(new URL("../queue-policy.mjs", import.meta.url), join(dir, "queue-policy.mjs"));
   await mkdir(join(dir, "server"), { recursive: true });
   await copyFile(new URL("../server/usage.js", import.meta.url), join(dir, "server", "usage.js"));
+  await copyFile(new URL("../server/image-tool.js", import.meta.url), join(dir, "server", "image-tool.js"));
   await copyFile(new URL("../server/gateway-config.js", import.meta.url), join(dir, "server", "gateway-config.js"));
   await copyFile(new URL("../server/auto-router.js", import.meta.url), join(dir, "server", "auto-router.js"));
   const args = [];
@@ -137,7 +138,7 @@ test("Waits for the queued sessions as a group before admitting the first", asyn
     calls.push(Date.now());
     const input = [270, 450][calls.length - 1] ?? 1;
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ usage: { input_tokens: input, output_tokens: 0 } }));
-  }, { PRISM_PROXY_GLOBAL_LIMITS: "off", PRISM_PROXY_GLOBAL_TOKEN_LIMITS: "global=1000/1600ms", PRISM_PROXY_PACE_START_PERCENT: "100" });
+  }, { PRISM_PROXY_GLOBAL_LIMITS: "off", PRISM_PROXY_GLOBAL_TOKEN_LIMITS: "global=1000/1600ms", PRISM_PROXY_PACE_START_PERCENT: "80" });
   const post = (id, size) => fetch(`${base}/v1/responses`, {
     method: "POST", headers: { "x-opencode-session-id": id },
     body: JSON.stringify({ model: "gpt-6.2-astra", input: "x".repeat(size) }),
@@ -332,6 +333,43 @@ test("Text requests survive an upstream reset before headers or before the first
   assert.equal(status.retries5xx, 2);
 });
 
+// A streamed reply must reach the client as it arrives unless the user switched
+// buffering on. Upstream's tool-call repair forced buffering on every request
+// that carries tools, which is every OpenCode session, whatever the switch said.
+for (const [label, env, buffered] of [["off by default", {}, false], ["switched on", { PRISM_PROXY_BUFFER: "1" }, true]]) {
+  test(`A streamed chat reply with tools is ${buffered ? "held back" : "not held back"} when buffering is ${label}`, { timeout: 15000 }, async (t) => {
+    const first = 'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n';
+    const rest = 'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n';
+    const base = await startProxy(t, (req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(first);
+      setTimeout(() => res.end(rest), 400);
+    }, env);
+    const started = Date.now();
+    const reply = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "z/glm-5.4",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }],
+      }),
+    });
+    const reader = reply.body.getReader();
+    const firstAt = Date.now() - started;
+    const head = new TextDecoder().decode((await reader.read()).value);
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+    }
+    assert.ok(head.includes('"hel"'), "the first chunk arrives unchanged");
+    if (buffered) assert.ok(firstAt >= 350, `buffering waits for the whole reply (first chunk at ${firstAt} ms)`);
+    else assert.ok(firstAt < 350, `the first chunk streams straight through (arrived at ${firstAt} ms)`);
+  });
+}
+
 test("A reset after a streamed event does not replay the request", { timeout: 10000 }, async (t) => {
   let attempts = 0;
   let upstreamSocket;
@@ -374,7 +412,7 @@ test("Compaction waits out 502s and resets without delivering partial buffered r
   });
   assert.equal(result.status, 200);
   assert.equal((await result.json()).choices[0].finish_reason, "stop");
-  assert.deepEqual(called, [...Array(3).fill("gpt-6.2-astra"), ...Array(3).fill("gpt-6.2-sol")]);
+  assert.deepEqual(called, [...Array(3).fill("gpt-6.2-astra"), ...Array(3).fill("claude-sonnet-4-6")]);
   const status = await (await fetch(`${base}/status`)).json();
   assert.equal(status.global["global|1"].total, called.length);
 });
@@ -423,7 +461,8 @@ test("Root aliases use their native APIs, the pooled key, and the shared usage w
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ usage }));
   });
   const list = await (await fetch(`${base}/v1/models`)).json();
-  assert.deepEqual(list.data.map(x => x.id).sort(), ["gpt-6.2-astra", ...ids].sort());
+  // The proxy always advertises the kly/* reroute alias for gpt-6.1-sol.
+  assert.deepEqual(list.data.map(x => x.id).sort(), ["gpt-6.2-astra", "kly/gpt-6.1-sol", ...ids].sort());
   for (const [route, models] of Object.entries(routes)) {
     for (const model of models) {
       const m = config.models[model];
@@ -515,6 +554,28 @@ test("Bare-major Claude requests are rewritten to adaptive thinking before forwa
   assert.deepEqual(seen.at(-1).thinking, { type: "enabled", budget_tokens: 1024 }, "a model without adaptive support keeps its shape");
   await (await post({ model: "claude-sonnet-5", max_tokens: 16, thinking: { type: "adaptive", display: "summarized" }, output_config: { effort: "xhigh" } })).arrayBuffer();
   assert.deepEqual(seen.at(-1).thinking, { type: "adaptive", display: "summarized" }, "an adaptive request is left alone");
+  await (await post({ model: "blind/claude-opus-5-5", max_tokens: 16, thinking: { type: "enabled", budget_tokens: 1024 }, output_config: { effort: "high" } })).arrayBuffer();
+  assert.deepEqual(seen.at(-1).thinking, { type: "adaptive" }, "a prefixed Claude 5 model is rewritten too");
+});
+
+test("Claude 5.x usage is priced from the catalog rates, including past requests", { timeout: 15000 }, async (t) => {
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"type":"message_start","message":{"usage":{"input_tokens":1000,"cache_read_input_tokens":200,"output_tokens":0}}}\n\n');
+    res.end('data: {"type":"message_delta","usage":{"output_tokens":100}}\n\n');
+  });
+  const response = await fetch(`${base}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": "test" },
+    body: JSON.stringify({ model: "blind/claude-opus-5-5", max_tokens: 128, messages: [{ role: "user", content: "hi" }] }),
+  });
+  await response.arrayBuffer();
+  assert.equal(response.status, 200);
+  const usage = (await (await fetch(`${base}/usage`)).json()).models["24h"]["blind/claude-opus-5-5"];
+  assert.equal(usage.requests, 1);
+  assert.equal(usage.cost, (1000*4 + 200*0.2 + 100*20)/1e6,
+    "input, cached input and output use the gateway's published rates");
 });
 
 test("A rejected per-turn effort request is retried without output_config.effort", { timeout: 15000 }, async (t) => {
@@ -592,4 +653,211 @@ test("New root aliases route to root chat completions, not Doway", { timeout: 15
     { url: "/v1/chat/completions", model: "prism/auto" },
     { url: "/v1/chat/completions", model: "fas/glm-5.2" },
   ]);
+});
+
+test("Reasoning summary events are aliased to the names OpenCode renders", async (t) => {
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"thinking"}\n\n');
+    res.write('data: {"type":"response.reasoning_summary_text.done","item_id":"rs_1","summary_index":0,"text":"thinking"}\n\n');
+    res.end('data: {"type":"response.output_text.delta","delta":"ok"}\n\n');
+  });
+  const response = await fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-6-sol", input: "ping", stream: true }),
+  });
+  const text = await response.text();
+  assert.match(text, /event: response\.reasoning\.delta/);
+  assert.match(text, /"type":"response\.reasoning\.delta"/);
+  assert.match(text, /"type":"response\.reasoning\.done"/);
+  assert.doesNotMatch(text, /reasoning_summary_text/);
+  assert.match(text, /"type":"response\.output_text\.delta"/);
+});
+
+test("Management routes require x-prism-admin, and a preflight does not authorize it", async (t) => {
+  let upstreamCalls = 0;
+  const base = await startProxy(t, (req, res) => {
+    upstreamCalls++;
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" }).end('{"usage":{"input_tokens":1,"output_tokens":1}}');
+  }, { PRISM_PROXY_PING_MODELS: "gpt-6.2-astra" });
+
+  const preflight = await fetch(`${base}/gateways`, {
+    method: "OPTIONS",
+    headers: { "access-control-request-method": "POST", "access-control-request-headers": "x-prism-admin, content-type" },
+  });
+  assert.equal(preflight.status, 204);
+  assert.doesNotMatch(preflight.headers.get("access-control-allow-headers") || "", /x-prism-admin/i,
+    "a preflight must not authorize the admin header");
+
+  const routes = [
+    ["POST /gateways", "/gateways", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }],
+    ["POST /gateways/discover", "/gateways/discover", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }],
+    ["DELETE /gateways/other", "/gateways/other", { method: "DELETE" }],
+    ["POST /keys", "/keys", { method: "POST", body: '{"add":"sk-extra"}' }],
+    ["POST /ping", "/ping", { method: "POST" }],
+  ];
+  for (const [name, path, opts] of routes) {
+    const r = await fetch(`${base}${path}`, opts);
+    assert.equal(r.status, 403, `${name} without x-prism-admin`);
+    assert.equal((await r.json()).error, "send the x-prism-admin: 1 header");
+  }
+  assert.equal(upstreamCalls, 0, "an unauthorized ping must not reach upstream");
+
+  const admin = { "x-prism-admin": "1" };
+  const ping = await fetch(`${base}/ping`, { method: "POST", headers: admin });
+  assert.equal(ping.status, 200);
+  assert.equal((await ping.json()).results[0].ok, true);
+  assert.equal(upstreamCalls, 1);
+
+  const addKey = await fetch(`${base}/keys`, { method: "POST", headers: admin, body: '{"add":"sk-extra"}' });
+  assert.equal(addKey.status, 200);
+  assert.equal((await addKey.json()).keys.length, 2);
+
+  const saved = await fetch(`${base}/gateways`, {
+    method: "POST",
+    headers: { ...admin, "content-type": "application/json" },
+    body: JSON.stringify({ id: "other", label: "Other", upstream: "http://127.0.0.1:9/v1", protocol: "openai-compatible" }),
+  });
+  assert.equal(saved.status, 200);
+  assert.equal((await saved.json()).gateways.length, 2);
+  const deleted = await fetch(`${base}/gateways/other`, { method: "DELETE", headers: admin });
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).gateways.length, 1);
+});
+
+test("Key reveal requires x-prism-admin and refuses any Origin header", async (t) => {
+  const base = await startProxy(t, (req, res) => { req.resume(); res.end("{}"); });
+  const reveal = (headers = {}) => fetch(`${base}/keys/reveal?slot=1`, { headers });
+
+  let r = await reveal();
+  assert.equal(r.status, 403);
+  assert.equal((await r.json()).error, "send the x-prism-admin: 1 header");
+
+  r = await reveal({ "x-prism-admin": "1" });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("access-control-allow-origin"), null, "a loopback reveal must not reflect an origin");
+  const revealed = await r.json();
+  assert.equal(revealed.slot, 1);
+  assert.equal(revealed.key, "test");
+
+  r = await reveal({ "x-prism-admin": "1", origin: "null" });
+  assert.equal(r.status, 403);
+  assert.equal(r.headers.get("access-control-allow-origin"), null);
+  r = await reveal({ "x-prism-admin": "1", origin: "http://evil.example" });
+  assert.equal(r.status, 403);
+});
+
+test("All keys disabled refuses the request instead of forwarding the client's credential", async (t) => {
+  let upstreamCalls = 0;
+  let forwardedAuth = null;
+  const base = await startProxy(t, (req, res) => {
+    upstreamCalls++;
+    forwardedAuth = req.headers.authorization;
+    req.resume();
+    res.writeHead(200, { "content-type": "application/json" }).end('{"usage":{"input_tokens":1,"output_tokens":1}}');
+  });
+
+  const disabled = await fetch(`${base}/keys`, {
+    method: "POST", headers: { "x-prism-admin": "1" }, body: '{"disable":1}',
+  });
+  assert.equal(disabled.status, 200);
+
+  const r = await fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client-secret" },
+    body: JSON.stringify({ model: "gpt-6.2-astra", input: "ping" }),
+  });
+  assert.equal(r.status, 503);
+  const body = await r.json();
+  assert.equal(body.error.code, "keys_disabled");
+  assert.match(body.error.message, /disabled/i);
+  assert.equal(upstreamCalls, 0, "a disabled pool must not send the client's credential upstream");
+  assert.equal(forwardedAuth, null);
+});
+
+test("A multi-byte character split across SSE chunks survives reasoning aliasing", async (t) => {
+  const event = (obj) => `event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`;
+  const payload = Buffer.from(event({ type: "response.reasoning_summary_text.delta", delta: "é" }) +
+    event({ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }));
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    // Split inside the two-byte UTF-8 sequence for "é" (0xC3 0xA9).
+    const split = payload.indexOf(0xc3) + 1;
+    res.write(payload.subarray(0, split));
+    setTimeout(() => res.end(payload.subarray(split)), 25);
+  });
+
+  const r = await fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "gpt-6.2-sol", input: "ping", stream: true }),
+  });
+  assert.equal(r.status, 200);
+  const text = await r.text();
+  assert.match(text, /response\.reasoning\.delta/);
+  assert.match(text, /é/);
+  assert.doesNotMatch(text, /\uFFFD/, "a split UTF-8 sequence must not become a replacement character");
+});
+
+test("Gateway discovery rejects non-http upstream schemes before fetching", async (t) => {
+  let modelFetches = 0;
+  const models = createServer((req, res) => {
+    modelFetches++;
+    res.writeHead(200, { "content-type": "application/json" }).end('{"data":[{"id":"gpt-4.1"}]}');
+  });
+  models.listen(0, "127.0.0.1");
+  await once(models, "listening");
+  t.after(() => models.close());
+  const base = await startProxy(t, (req, res) => { req.resume(); res.end("{}"); });
+
+  const discover = (upstream) => fetch(`${base}/gateways/discover`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-prism-admin": "1" },
+    body: JSON.stringify({ upstream }),
+  });
+  for (const upstream of ["file:///etc/passwd", "data:application/json,%7B%7D"]) {
+    const r = await discover(upstream);
+    assert.equal(r.status, 400, `${upstream} must be rejected`);
+    assert.match((await r.json()).error, /http/i);
+  }
+  assert.equal(modelFetches, 0, "an unsupported scheme must be rejected before fetch");
+
+  const ok = await discover(`http://127.0.0.1:${models.address().port}/v1`);
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).models, ["gpt-4.1"]);
+  assert.equal(modelFetches, 1);
+});
+
+test("GLM requests clamp unsupported thinking parameters instead of failing", async (t) => {
+  const bodies = [];
+  const base = await startProxy(t, (req, res) => {
+    const chunks = [];
+    req.on("data", c => chunks.push(c));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}');
+    });
+  });
+  const post = (extra) => fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "z/glm-5.4", messages: [{ role: "user", content: "hi" }], max_tokens: 8, ...extra }),
+  });
+
+  let r = await post({ reasoning_effort: "medium", enable_thinking: false });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.equal(bodies[0].reasoning_effort, "high", "unsupported effort is mapped to an accepted level");
+  assert.equal("enable_thinking" in bodies[0], false, "thinking cannot be disabled on GLM 5.x");
+
+  r = await post({ reasoning_effort: "max", thinking: { type: "disabled" } });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.equal(bodies[1].reasoning_effort, "max");
+  assert.deepEqual(bodies[1].thinking, { type: "enabled" });
 });

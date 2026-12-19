@@ -70,6 +70,23 @@ adds any other model the proxy's `/v1/models` lists, so new root aliases appear
 without editing the file.
 Use `prism/gpt-image-2` for image generation; it is not a session chat model.
 
+### Prism image tool
+
+The Prism server plugin registers a direct `prism_generate_image` tool for
+requests to create an image. It takes a prompt and an optional output path,
+and generates one PNG through the proxy using `gpt-image-2`. The result includes
+the saved file and its path; without an output path it uses a unique file in the
+system's OpenCode temporary directory. A specified parent directory must
+already exist, and the tool never overwrites an existing file.
+
+The tool honors OpenCode's `generate_image`, `edit`, and external-directory
+permissions as applicable. Requests use the session's pinned proxy key and
+normal rate limits and usage accounting. Image generation can incur charges.
+This tool creates new images; it does not edit or accept reference images.
+Older tool results with local file attachments are omitted from outgoing model
+context so they cannot block a conversation; their saved files and path text
+are left unchanged.
+
 The provider's `apiKey` is `{env:PRISM_API_KEY}`. With a key in `keys.json` the
 proxy replaces whatever the client sends, so the env var only needs to be
 non-empty. Set it in the OpenCode server environment:
@@ -125,10 +142,11 @@ One session is pinned to one key and keeps using it. New sessions take the key
 with the fewest live sessions. Pins expire after 14 days. `PRISM_PROXY_KEYS`
 adds keys from the environment; `PRISM_PROXY_KEYS_FILE` moves the file.
 
-`GET /keys` shows masked keys, pins and live sessions. `POST /keys` accepts
-`{"add":"..."}`, `{"set":1,"key":"..."}`, `{"remove":1}` and
-`{"pin":{"session":"ses_...","key":1}}`. `GET /keys/reveal?slot=1` returns the
-full key to a loopback client only.
+`GET /keys` shows masked keys, pins and live sessions. `POST /keys` (with
+`x-prism-admin: 1`) accepts `{"add":"..."}`, `{"set":1,"key":"..."}`,
+`{"remove":1}` and `{"pin":{"session":"ses_...","key":1}}`.
+`GET /keys/reveal?slot=1` (with `x-prism-admin: 1`) returns the full key to a
+loopback client only, and refuses any request that carries an `Origin` header.
 
 ## Billing
 
@@ -146,12 +164,19 @@ Costs are list-price estimates, not what PrismRouter bills.
 
 ## Endpoints
 
+Management routes that change state or return secrets require the
+`x-prism-admin: 1` header; `GET` routes do not.
+
 - `GET /healthz` -> `prism-proxy OK`
 - `GET /status` -> limits, queue, per-model counters, key slots, global window
 - `GET /usage` -> 24u / 24h / 7d / 30d / all windows
 - `GET /limits` -> plan quota progress: minute, 5-hour and week windows (requests, input, cache write/read, output, cost), with caps and reset times
 - `GET /keys` -> masked pool and session pins
-- `POST /keys` -> add, set, remove, pin
+- `POST /keys` with `x-prism-admin: 1` -> add, set, remove, pin
+- `GET /keys/reveal?slot=1` with `x-prism-admin: 1` -> full key, loopback only, no `Origin` header
+- `GET /gateways` -> configured gateways
+- `POST /gateways`, `DELETE /gateways/:id`, `POST /gateways/discover` with `x-prism-admin: 1` -> save, delete, discover models
+- `POST /ping` with `x-prism-admin: 1` -> ping models
 - `POST /admin/reload` with `x-prism-admin: 1` -> hot-reload `index.js`
 
 ## Env vars

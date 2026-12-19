@@ -42,6 +42,7 @@ const panelRpc = { id: "prism.panel", events: {}, methods: {
   keysList: { input: panelObj, output: panelObj },
   keysUpdate: { input: panelObj, output: panelObj, errors: panelRejected },
   ping: { input: panelObj, output: panelObj },
+  pacing: { input: panelObj, output: panelObj },
 } };
 // RPC goes through ctx.client, which the docs say "changes after the server
 // restarts" - but a GUI setup() runs once per Desktop window, and an already
@@ -210,6 +211,12 @@ class Odometer {
   constructor() {
     this.el = document.createElement("span");
     this.el.className = "prism-odometer";
+    // The rolling digit strips are decoration: without this a screen reader
+    // reads all ten digits of every position. The owning cell/card carries
+    // the accessible value instead (see ariaTarget).
+    this.el.setAttribute("aria-hidden", "true");
+    this.ariaTarget = null;
+    this.label = "";
     this._value = "";
     this._digits = [];
   }
@@ -222,6 +229,7 @@ class Odometer {
     if (next === this._value) return;
     const prev = this._value;
     this._value = next;
+    if (this.ariaTarget) this.ariaTarget.setAttribute("aria-label", `${this.label}: ${next}`);
 
     const prevChars = prev.split("");
     const nextChars = next.split("");
@@ -330,10 +338,304 @@ function viewStateFor(gwId) {
   const key = gwId || "__primary__";
   let st = gatewayViewState.get(key);
   if (!st) {
-    st = { win: "24u", keyView: "all", keysOpen: false, expandedAgents: new Set(), expandedMetrics: new Set() };
+    st = { win: "24u", keyView: "all", keysOpen: false, disabledOpen: false, expandedAgents: new Set(), expandedMetrics: new Set() };
     gatewayViewState.set(key, st);
   }
   return st;
+}
+
+// ---- Chat animation state (module-level, shared across all panels) --------
+let _prismAnimStyle = null;
+let _prismAnimObserver = null;
+let _prismAnimRaf = 0;
+let _prismAnimSettings = {
+  masterEnabled: true,
+  nativeTextFade: false,
+  textFadeDuration: 350,
+  codeFadeDuration: 300,
+  stagger: 70,
+  entranceEnabled: true,
+  entranceDuration: 200,
+  lift: 8,
+};
+
+// Tracks stable markdown-block keys so DOM replacements don't re-animate
+const _prismSeenBlockKeys = new Set();
+function _addSeenBlockKey(key) {
+  if (!key) return;
+  if (_prismSeenBlockKeys.size > 2000) {
+    const arr = Array.from(_prismSeenBlockKeys).slice(-1000);
+    _prismSeenBlockKeys.clear();
+    arr.forEach(k => _prismSeenBlockKeys.add(k));
+  }
+  _prismSeenBlockKeys.add(key);
+}
+
+// The desktop key includes mode (e.g. ...:0:code → ...:0:full on completion).
+// Strip the trailing mode so we still recognise the block after it transitions.
+function _modeAgnosticBlockKey(key) {
+  if (!key) return null;
+  const parts = key.split(":");
+  if (parts.length >= 4) {
+    const last = parts[parts.length - 1];
+    if (last === "code" || last === "full" || last === "live") {
+      return parts.slice(0, -1).join(":");
+    }
+  }
+  return key;
+}
+
+function _injectPrismAnimationStyles() {
+  if (_prismAnimStyle) return;
+  _prismAnimStyle = document.getElementById("prism-animation-style");
+  if (_prismAnimStyle) return;
+  _prismAnimStyle = document.createElement("style");
+  _prismAnimStyle.id = "prism-animation-style";
+  _prismAnimStyle.textContent = `
+    /* Line-by-line left-to-right fade — matches Android chat behaviour */
+    .prism-line-fade {
+      opacity: 0;
+      -webkit-mask-image: linear-gradient(to right, transparent 0%, black 35%, black 100%);
+      -webkit-mask-size: 300% 100%;
+      -webkit-mask-position: 100% 0;
+      mask-image: linear-gradient(to right, transparent 0%, black 35%, black 100%);
+      mask-size: 300% 100%;
+      mask-position: 100% 0;
+      animation: prism-line-reveal var(--prism-word-duration,350ms) ease-out forwards !important;
+    }
+    .prism-line-fade.prism-code-block {
+      animation-duration: var(--prism-code-duration,300ms) !important;
+    }
+    /* Completed rows: prevent desktop's markdown-word-enter from re-fading */
+    :root:not([data-prism-native-fade="1"]) [data-prism-enter] [data-markdown-enter] {
+      animation: none !important;
+      opacity: 1 !important;
+      -webkit-mask-image: none !important;
+      mask-image: none !important;
+      clip-path: none !important;
+    }
+    /* Also accelerate the desktop's built-in word fades */
+    :root:not([data-prism-native-fade="1"]) [data-markdown-enter] {
+      animation-duration: var(--prism-word-duration,350ms) !important;
+    }
+    /* Native-only mode: strip the PRISM wipe and leave OpenCode's own fade */
+    :root[data-prism-native-fade="1"] .prism-line-fade {
+      animation: none !important;
+      opacity: 1 !important;
+      -webkit-mask-image: none !important;
+      mask-image: none !important;
+    }
+    @keyframes prism-line-reveal {
+      to {
+        opacity: 1;
+        -webkit-mask-position: 0% 0;
+        mask-position: 0% 0;
+      }
+    }
+    @keyframes markdown-block-enter {
+      from { opacity: 0; transform: translateY(3px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes prism-row-enter {
+      from { opacity: 0; transform: translateY(var(--prism-lift,8px)); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    [data-prism-enter] {
+      animation: prism-row-enter var(--prism-enter-duration,200ms) ease-out forwards;
+    }
+    :root[data-motion="reduce"] .prism-line-fade,
+    :root[data-motion="reduce"] [data-prism-enter] {
+      animation: none !important;
+      opacity: 1 !important;
+      transform: none !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .prism-line-fade,
+      [data-prism-enter] {
+        animation: none !important;
+        opacity: 1 !important;
+        transform: none !important;
+      }
+    }
+    .prism-streaming-section { padding:6px 0;display:flex;flex-direction:column;gap:6px; }
+    .prism-streaming-section + .prism-streaming-section { border-top:1px solid var(--v2-border-border-muted); }
+    .prism-streaming-heading { font-size:11px;font-weight:var(--font-weight-medium,530);letter-spacing:.04em;text-transform:uppercase;color:var(--v2-text-text-muted); }
+    .prism-streaming-row { display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center; }
+    .prism-streaming-row input[type=range] { width:100%;accent-color:var(--v2-text-text-base);cursor:pointer;opacity:0.7;transition:opacity 150ms; }
+    .prism-streaming-row input[type=range]:hover { opacity:1; }
+    .prism-streaming-value { font-variant-numeric:tabular-nums;font-size:var(--font-size-small,13px);color:var(--v2-text-text-base);min-width:3ch;text-align:right; }
+    .prism-streaming-hint { font-size:11px;color:var(--v2-text-text-muted); }
+    .prism-streaming-checkbox { display:flex;align-items:center;gap:6px;cursor:pointer;font-size:var(--font-size-small,13px); }
+    .prism-streaming-checkbox input { accent-color:var(--v2-text-text-base);cursor:pointer; }
+  `;
+  document.head.appendChild(_prismAnimStyle);
+}
+
+function _isUserMessage(row) {
+  if (!row) return false;
+  if (row.getAttribute("data-message-role") === "user") return true;
+  if (row.querySelector('[data-message-role="user"]')) return true;
+  const type = row.getAttribute("data-timeline-type") || row.getAttribute("data-row-type");
+  if (type === "user" || type === "human") return true;
+  return false;
+}
+
+function _syncAnimCssVars() {
+  const s = _prismAnimSettings;
+  const r = document.documentElement;
+  r.style.setProperty("--prism-word-duration", s.textFadeDuration + "ms");
+  r.style.setProperty("--prism-code-duration", s.codeFadeDuration + "ms");
+  r.style.setProperty("--prism-enter-duration", s.entranceDuration + "ms");
+  r.style.setProperty("--prism-lift", s.lift + "px");
+  // Native-only mode: no PRISM wipe, no override of OpenCode's own fade.
+  if (s.nativeTextFade) r.setAttribute("data-prism-native-fade", "1");
+  else r.removeAttribute("data-prism-native-fade");
+}
+
+function _loadAnimSettings() {
+  try {
+    const legacy = localStorage.getItem("text-fade:v2");
+    if (legacy) {
+      const l = JSON.parse(legacy);
+      const migrated = {
+        masterEnabled: true,
+        nativeTextFade: false,
+        textFadeDuration: typeof l.textFade === "number" ? l.textFade : 350,
+        codeFadeDuration: typeof l.codeFade === "number" ? l.codeFade : 300,
+        stagger: typeof l.stagger === "number" ? l.stagger : 70,
+        entranceEnabled: true,
+        entranceDuration: 200,
+        lift: 8,
+      };
+      localStorage.setItem("prism:chat-animation:v1", JSON.stringify(migrated));
+      localStorage.removeItem("text-fade:v2");
+      return migrated;
+    }
+  } catch {}
+  try {
+    const raw = localStorage.getItem("prism:chat-animation:v1");
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return {
+    masterEnabled: true,
+    nativeTextFade: false,
+    textFadeDuration: 350,
+    codeFadeDuration: 300,
+    stagger: 70,
+    entranceEnabled: true,
+    entranceDuration: 200,
+    lift: 8,
+  };
+}
+
+function _saveAnimSettings(settings) {
+  try { localStorage.setItem("prism:chat-animation:v1", JSON.stringify(settings)); } catch {}
+}
+
+function _applyTextFade(host, settings) {
+  if (!settings.masterEnabled || settings.nativeTextFade) return;
+  let lineIndex = 0;
+
+  // 1) Block-level lines get the smooth left-to-right mask-image wipe
+  const blocks = host.querySelectorAll(
+    "p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, table, tbody, thead, tr, .markdown-block"
+  );
+  for (const block of blocks) {
+    if (block.classList.contains("prism-line-fade")) continue;
+
+    // Skip blocks inside completed rows (already visible, no longer streaming)
+    const row = block.closest("[data-timeline-row]");
+    if (row && row.hasAttribute("data-prism-enter") && !row.querySelector("[data-streaming]")) {
+      block.classList.add("prism-line-fade"); // memoize so we don't re-check
+      continue;
+    }
+
+    // Skip blocks we've already seen by their stable markdown key (survives DOM replacement)
+    const wrapper = block.closest("[data-markdown-block]");
+    const blockKey = wrapper?.dataset?.markdownKey;
+    const agnosticKey = _modeAgnosticBlockKey(blockKey);
+    if (blockKey && _prismSeenBlockKeys.has(blockKey)) {
+      block.classList.add("prism-line-fade"); // memoize new element
+      continue;
+    }
+    if (agnosticKey && _prismSeenBlockKeys.has(agnosticKey)) {
+      block.classList.add("prism-line-fade"); // memoize new element
+      continue;
+    }
+
+    if (lineIndex >= 200) break;
+    if (!block.textContent?.trim()) continue;
+
+    block.classList.add("prism-line-fade");
+    if (blockKey) _addSeenBlockKey(blockKey);
+    if (agnosticKey) _addSeenBlockKey(agnosticKey);
+    if (block.closest("pre, .code-block, [data-code-block]")) {
+      block.classList.add("prism-code-block");
+    }
+    block.style.animationDelay = `${lineIndex * settings.stagger}ms`;
+    lineIndex++;
+  }
+
+  // 2) Inline <code> (not inside <pre>) — smooth wipe so it doesn't pop in whole
+  const inlineCodes = host.querySelectorAll("code:not(pre code)");
+  for (const code of inlineCodes) {
+    if (code.classList.contains("prism-line-fade")) continue;
+    if (lineIndex >= 200) break;
+    const text = code.textContent;
+    if (!text || !text.trim()) continue;
+
+    // Skip code inside completed rows
+    const row = code.closest("[data-timeline-row]");
+    if (row && row.hasAttribute("data-prism-enter") && !row.querySelector("[data-streaming]")) {
+      code.classList.add("prism-line-fade");
+      continue;
+    }
+
+    code.classList.add("prism-line-fade");
+    code.style.animationDelay = `${lineIndex * settings.stagger}ms`;
+    lineIndex++;
+  }
+}
+
+function _flushPrismAnimations() {
+  if (!_prismAnimRaf) return;
+  _prismAnimRaf = 0;
+  const settings = _prismAnimSettings;
+  if (!document.body.querySelector("[data-timeline-row], [data-streaming]")) return;
+  document.querySelectorAll("[data-timeline-row]").forEach(row => {
+    if (row.hasAttribute("data-prism-enter")) return;
+    if (settings.masterEnabled && settings.entranceEnabled && !_isUserMessage(row)) {
+      if (row.querySelector("[data-streaming]")) return; // Skip streaming rows
+      row.setAttribute("data-prism-enter", "");
+    }
+  });
+  document.querySelectorAll("[data-streaming]").forEach(host => {
+    _applyTextFade(host, settings);
+  });
+}
+
+function _startPrismAnimations(settings) {
+  _injectPrismAnimationStyles();
+  if (_prismAnimObserver) return;
+  _prismAnimSettings = settings;
+  _syncAnimCssVars();
+  _prismAnimObserver = new MutationObserver(() => {
+    if (_prismAnimRaf) return;
+    _prismAnimRaf = requestAnimationFrame(() => {
+      _flushPrismAnimations();
+    });
+  });
+  _prismAnimObserver.observe(document.body, { childList: true, subtree: true });
+  document.querySelectorAll("[data-timeline-row]").forEach(row => {
+    if (row.hasAttribute("data-prism-enter")) return;
+    if (settings.masterEnabled && settings.entranceEnabled && !_isUserMessage(row)) {
+      if (row.querySelector("[data-streaming]")) return; // Skip streaming rows
+      row.setAttribute("data-prism-enter", "");
+    }
+  });
+  document.querySelectorAll("[data-streaming]").forEach(host => {
+    _applyTextFade(host, settings);
+  });
 }
 
 function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessionInfo, syncModels, control, panel, gwOpts = {}) {
@@ -467,7 +769,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel .prism-range { padding:4px 6px; white-space:nowrap; color:var(--v2-text-text-muted); }
     .prism-usage-panel .prism-key-heading:hover { background:var(--v2-overlay-simple-overlay-hover); }
     .prism-usage-panel .prism-range:hover, .prism-usage-panel .prism-range[aria-pressed="true"] { color:var(--v2-text-text-base); }
-    .prism-usage-panel :is(button,input,select):focus-visible { outline:2px solid var(--v2-border-border-focus); outline-offset:1px; }
+    .prism-usage-panel :is(button,input,select,summary,[tabindex]):focus-visible { outline:2px solid var(--v2-border-border-focus); outline-offset:1px; }
     .prism-usage-panel .prism-key-heading { display:flex; align-items:center; gap:6px; padding:5px 4px; text-align:start; font-weight:var(--font-weight-medium,530); }
     .prism-usage-panel .prism-gateways { position:relative; display:flex; align-items:center; gap:2px; overflow-x:auto; scrollbar-width:none; border-bottom:1px solid var(--v2-border-border-muted); padding-bottom:2px; flex:none; }
     .prism-usage-panel .prism-gateways::-webkit-scrollbar { display:none; }
@@ -486,11 +788,11 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     .prism-usage-panel [data-component=text-input-v2] { width:100% !important; min-width:0 !important; max-width:100% !important; }
     .prism-usage-panel [data-component=select-v2] { width:auto !important; min-width:92px; max-width:160px; }
     /* ---- odometer ---------------------------------------------------------- */
-    .prism-odometer { display:inline-flex; align-items:center; font-variant-numeric:tabular-nums; white-space:nowrap; }
-    .prism-odometer-digit { display:inline-block; width:0.62em; height:1.2em; overflow:hidden; vertical-align:middle; position:relative; }
+    .prism-odometer { display:inline-grid; grid-auto-flow:column; grid-auto-columns:min-content; align-items:center; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .prism-odometer-digit { width:0.62em; height:1.2em; overflow:hidden; position:relative; }
     .prism-odometer-track { display:block; position:absolute; left:0; top:0; transition:transform 0.35s cubic-bezier(0.25, 0.46, 0.45, 0.94); }
     .prism-odometer-track span { display:block; height:1.2em; line-height:1.2em; text-align:center; }
-    .prism-odometer-static { display:inline-block; vertical-align:middle; }
+    .prism-odometer-static { display:flex; align-items:center; justify-content:center; height:1.2em; line-height:1.2em; }
   `;
   root.appendChild(style);
   function iconAction(label, props) {
@@ -766,6 +1068,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       limGrid.appendChild(makeFieldBlock("Tokens / day", makeDialogInput({
         label: "Tokens per day", placeholder: "e.g. 50m", value: tpdVal, setValue: setTpdVal, numeric: true,
       })));
+
       const limHint = document.createElement("div");
       limHint.className = "prism-dlg-hint";
       limHint.textContent = "Supports shorthand (500k, 10m, 1b) and spaces · leave blank to disable.";
@@ -1169,6 +1472,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         });
       });
     } else {
+      const previouslyFocused = document.activeElement;
       const backdrop = document.createElement("div");
       backdrop.className = "prism-dlg-backdrop";
       backdrop.setAttribute("role", "dialog");
@@ -1182,12 +1486,36 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       const d = document.createElement("div");
       d.className = "prism-dlg-hint";
       d.textContent = description;
-      const close = () => backdrop.remove();
+      d.id = "prism-dlg-desc-" + crypto.randomUUID();
+      backdrop.setAttribute("aria-describedby", d.id);
+      const close = () => {
+        if (!backdrop.isConnected) return;
+        backdrop.remove();
+        document.removeEventListener("keydown", onKey, true);
+        if (previouslyFocused && typeof previouslyFocused.focus === "function") previouslyFocused.focus();
+      };
+      const focusables = () => [...backdrop.querySelectorAll(
+        'button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])',
+      )].filter((el) => !el.disabled && el.getClientRects().length > 0);
+      function onKey(e) {
+        if (e.key === "Escape") { e.preventDefault(); close(); return; }
+        if (e.key !== "Tab") return;
+        const list = focusables();
+        if (!list.length) return;
+        const first = list[0], last = list[list.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && (document.activeElement === last || !backdrop.contains(document.activeElement))) {
+          e.preventDefault(); first.focus();
+        }
+      }
       backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+      document.addEventListener("keydown", onKey, true);
       const { form, footerEl } = buildBodyAndFooter(close);
       card.append(h, d, form, footerEl);
       backdrop.appendChild(card);
       document.body.appendChild(backdrop);
+      // Move focus into the dialog on the next frame, after its inputs exist.
+      requestAnimationFrame(() => { const first = focusables()[0]; if (first) first.focus(); });
     }
   }
 
@@ -1347,7 +1675,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       return;
     }
     if (!keyFilterBox.parentNode) head.insertBefore(keyFilterBox, configBtn);
-    const ids = ["all", ...keys.map((k) => String(k.index))];
+    const ids = ["all", ...keys.filter((k) => k.enabled !== false).map((k) => String(k.index))];
     if (!ids.includes(keyView())) setKeyView("all");
     const sig = ids.join(",");
     if (sig !== keyOptionsSig) {
@@ -1625,11 +1953,16 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       "border:" + BORDER,
       "min-width:0",
     ].join(";");
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", `${label}: —`);
     const k = document.createElement("div");
     k.textContent = label;
+    k.setAttribute("aria-hidden", "true");
     k.style.cssText = "font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--v2-text-text-muted)";
     const odo = new Odometer();
     odo.el.style.cssText = "font-size:16px;font-weight:var(--font-weight-bold,670);margin-top:3px;white-space:nowrap";
+    odo.ariaTarget = card;
+    odo.label = label;
     odo.setValue("—");
     card.appendChild(k);
     card.appendChild(odo.el);
@@ -1639,9 +1972,16 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
   // ---- table --------------------------------------------------------------
   const table = document.createElement("table");
+  table.setAttribute("role", "table");
+  table.setAttribute("aria-label", "Model usage");
   table.style.cssText = "width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;user-select:text;-webkit-user-select:text";
   const modelScroll = document.createElement('div');
   modelScroll.className = 'prism-models prism-table-scroll';
+  // The table can be wider than the side panel. Make the scroll container
+  // focusable so keyboard users can reach the hidden columns.
+  modelScroll.tabIndex = 0;
+  modelScroll.setAttribute("role", "region");
+  modelScroll.setAttribute("aria-label", "Model usage table");
   modelScroll.appendChild(table);
   const [fullColumns, setFullColumns] = createSignal(false);
   const columnsSlot = document.createElement("div");
@@ -1827,9 +2167,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     }
     const here = sessionId();
     const tbl = document.createElement("table");
+    tbl.setAttribute("role", "table");
+    tbl.setAttribute("aria-label", "Sessions");
     sessionsList.classList.add('prism-sessions','prism-table-scroll');
     tbl.style.cssText = "width:100%;border-collapse:collapse;font-size:var(--font-size-small,13px);user-select:text;-webkit-user-select:text;cursor:text";
     const head = document.createElement("tr");
+    head.setAttribute("role", "row");
     head.className = 'prism-session-head';
     head.appendChild(th("Session", "left"));
     head.appendChild(th("Key", "center", "the key this session is pinned to; all its requests use that key's limits"));
@@ -1839,7 +2182,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     head.appendChild(th("State", "left", "Running sessions, including nested subagents. Each session counts once."));
     head.appendChild(th("Forecast", "right", "Estimated token budget for the next request, not billed usage"));
     head.appendChild(th("Schedule", "left"));
-    tbl.appendChild(head);
+    const thead = document.createElement("thead");
+    thead.setAttribute("role", "rowgroup");
+    thead.appendChild(head);
+    tbl.appendChild(thead);
+    const tbody = document.createElement("tbody");
+    tbody.setAttribute("role", "rowgroup");
+    tbl.appendChild(tbody);
 
     const nodes = new Map(sessions.map(s => [s.id, { id: s.id, usage: s, info: infoOf(s.id), children: [] }]));
     const roots = [];
@@ -1870,6 +2219,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     function appendSession(node, target, last) {
       const s = node.usage;
       const tr = document.createElement("tr");
+      tr.setAttribute("role", "row");
       tr.title = node.id;
       tr.className = 'prism-session-row';
 
@@ -1910,7 +2260,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         return running;
       }
       const groupRow = target.insertRow();
+      groupRow.setAttribute("role", "row");
       const cell = groupRow.insertCell();
+      cell.setAttribute("role", "cell");
       cell.className = 'prism-group-cell';
       cell.colSpan = 8;
       cell.style.paddingInlineStart = "12px";
@@ -1928,10 +2280,16 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       const scroll = document.createElement("div");
       scroll.style.cssText = "max-height:14rem;overflow:auto";
       const subtable = document.createElement("table");
+      subtable.setAttribute("role", "table");
       subtable.style.cssText = tbl.style.cssText;
       subtable.setAttribute("aria-label", `Subagents of ${title}`);
-      subtable.appendChild(head.cloneNode(true));
-      node.children.forEach((child, i) => { running += appendSession(child, subtable, i === node.children.length - 1); });
+      const subHead = document.createElement("thead");
+      subHead.setAttribute("role", "rowgroup");
+      subHead.appendChild(head.cloneNode(true));
+      const subBody = document.createElement("tbody");
+      subBody.setAttribute("role", "rowgroup");
+      subtable.append(subHead, subBody);
+      node.children.forEach((child, i) => { running += appendSession(child, subBody, i === node.children.length - 1); });
       scroll.appendChild(subtable);
       group.append(toggle, scroll);
       cell.appendChild(group);
@@ -2033,7 +2391,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       action.appendChild(slot); tr.appendChild(action);
 
     }
-    roots.forEach((node, i) => appendSession(node, tbl, i === roots.length - 1));
+    roots.forEach((node, i) => appendSession(node, tbody, i === roots.length - 1));
     sessionsList.appendChild(tbl);
     if (focusedGroup) sessionsList.querySelector(`summary[data-agent-group="${CSS.escape(focusedGroup)}"]`)?.focus({ preventScroll: true });
     if (focusedAction) (sessionsList.querySelector(`[data-session-control="${CSS.escape(focusedAction)}"] button`) || sessionsList.querySelector(`button[data-session-control="${CSS.escape(focusedAction)}"]`))?.focus({preventScroll:true});
@@ -2041,6 +2399,231 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   renderSessions();
+
+  // ---- Streaming & Animation ------------------------------------------------
+  const animBox = document.createElement("div");
+  animBox.style.cssText = "border-top:" + BORDER + ";padding:10px 0;display:flex;flex-direction:column;gap:6px";
+
+  const animTitle = document.createElement("div");
+  animTitle.textContent = "Streaming & Animation";
+  animTitle.style.cssText = "font-size:11px;font-weight:var(--font-weight-medium,530);letter-spacing:.04em;text-transform:uppercase;color:var(--v2-text-text-muted)";
+  animBox.appendChild(animTitle);
+
+  // Initialize settings & observer once per panel mount (guards prevent dupes)
+  const animSettings = _loadAnimSettings();
+  _startPrismAnimations(animSettings);
+
+  // --- master toggle --------------------------------------------------------
+  const [masterEnabled, setMasterEnabled] = createSignal(animSettings.masterEnabled);
+  const masterRow = document.createElement("label");
+  masterRow.className = "prism-streaming-checkbox";
+  const masterCb = document.createElement("input");
+  masterCb.type = "checkbox";
+  masterCb.checked = animSettings.masterEnabled;
+  masterRow.appendChild(masterCb);
+  const masterSpan = document.createElement("span");
+  masterSpan.textContent = "Enable chat animations";
+  masterRow.appendChild(masterSpan);
+  animBox.appendChild(masterRow);
+  createEffect(() => { masterCb.checked = masterEnabled(); });
+  masterCb.addEventListener("change", () => {
+    const v = masterCb.checked;
+    setMasterEnabled(v);
+    animSettings.masterEnabled = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+  });
+
+  // --- helper for slider groups ---------------------------------------------
+  function makeSlider(label, min, max, step, value, suffix, onChange, hint) {
+    const section = document.createElement("div");
+    section.className = "prism-streaming-section";
+    const head = document.createElement("div");
+    head.className = "prism-streaming-heading";
+    head.textContent = label;
+    section.appendChild(head);
+    const row = document.createElement("div");
+    row.className = "prism-streaming-row";
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(value);
+    const valSpan = document.createElement("span");
+    valSpan.className = "prism-streaming-value";
+    valSpan.textContent = String(value) + (suffix || "");
+    input.addEventListener("input", () => { valSpan.textContent = input.value + (suffix || ""); });
+    input.addEventListener("change", () => { onChange(Number(input.value)); });
+    row.appendChild(input);
+    row.appendChild(valSpan);
+    section.appendChild(row);
+    if (hint) {
+      const h = document.createElement("div");
+      h.className = "prism-streaming-hint";
+      h.textContent = hint;
+      section.appendChild(h);
+    }
+    return { section, input, valSpan };
+  }
+
+  // --- Section 1: SSE Token Pacer -------------------------------------------
+  const pacerBox = document.createElement("div");
+  pacerBox.className = "prism-streaming-section";
+  const pacerHead = document.createElement("div");
+  pacerHead.className = "prism-streaming-heading";
+  pacerHead.textContent = "SSE Token Pacer";
+  pacerBox.appendChild(pacerHead);
+
+  const [tokenPace, setTokenPace] = createSignal(40);
+  const [tokenBurst, setTokenBurst] = createSignal(5);
+
+  async function savePacing() {
+    try {
+      await panel.pacing({
+        gateway: currentGwId(),
+        method: "POST",
+        body: { tokenPace: tokenPace(), tokenBurst: tokenBurst() },
+      });
+    } catch {}
+  }
+
+  const paceSlider = makeSlider("Token pace", 0, 200, 5, 40, "ms", (v) => {
+    setTokenPace(v);
+    savePacing();
+  }, "Delay between streamed tokens");
+  pacerBox.appendChild(paceSlider.section);
+
+  const burstSlider = makeSlider("Token burst", 1, 20, 1, 5, "", (v) => {
+    setTokenBurst(v);
+    savePacing();
+  }, "Tokens sent in each burst");
+  pacerBox.appendChild(burstSlider.section);
+  animBox.appendChild(pacerBox);
+
+  async function loadPacing() {
+    try {
+      const res = await panel.pacing({ gateway: currentGwId() });
+      if (res && typeof res.tokenPace === "number") {
+        setTokenPace(res.tokenPace);
+        paceSlider.input.value = String(res.tokenPace);
+        paceSlider.valSpan.textContent = String(res.tokenPace) + "ms";
+      }
+      if (res && typeof res.tokenBurst === "number") {
+        setTokenBurst(res.tokenBurst);
+        burstSlider.input.value = String(res.tokenBurst);
+        burstSlider.valSpan.textContent = String(res.tokenBurst);
+      }
+    } catch {}
+  }
+  loadPacing();
+
+  // --- Section 2: Text Fade -------------------------------------------------
+  const fadeBox = document.createElement("div");
+  fadeBox.className = "prism-streaming-section";
+  const fadeHead = document.createElement("div");
+  fadeHead.className = "prism-streaming-heading";
+  fadeHead.textContent = "Text Fade";
+  fadeBox.appendChild(fadeHead);
+
+  // Native-only mode: leave the desktop app's own fade untouched and skip the
+  // PRISM wipe entirely (no --prism-* duration override either).
+  const nativeFadeRow = document.createElement("label");
+  nativeFadeRow.className = "prism-streaming-checkbox";
+  const nativeFadeCb = document.createElement("input");
+  nativeFadeCb.type = "checkbox";
+  nativeFadeCb.checked = Boolean(animSettings.nativeTextFade);
+  nativeFadeRow.appendChild(nativeFadeCb);
+  const nativeFadeLbl = document.createElement("span");
+  nativeFadeLbl.textContent = "Use OpenCode's built-in fade only";
+  nativeFadeRow.appendChild(nativeFadeLbl);
+  fadeBox.appendChild(nativeFadeRow);
+  nativeFadeCb.addEventListener("change", () => {
+    const v = nativeFadeCb.checked;
+    animSettings.nativeTextFade = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+    if (v) {
+      document.querySelectorAll(".prism-line-fade").forEach((el) => {
+        el.classList.remove("prism-line-fade", "prism-code-block");
+        el.style.animationDelay = "";
+      });
+    }
+  });
+
+  const textFadeSlider = makeSlider("Text fade duration", 0, 600, 10, animSettings.textFadeDuration, "ms", (v) => {
+    animSettings.textFadeDuration = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+  });
+  fadeBox.appendChild(textFadeSlider.section);
+
+  const codeFadeSlider = makeSlider("Code fade duration", 0, 600, 10, animSettings.codeFadeDuration, "ms", (v) => {
+    animSettings.codeFadeDuration = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+  });
+  fadeBox.appendChild(codeFadeSlider.section);
+
+  const staggerSlider = makeSlider("Stagger", 0, 100, 5, animSettings.stagger, "ms", (v) => {
+    animSettings.stagger = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+  });
+  fadeBox.appendChild(staggerSlider.section);
+  animBox.appendChild(fadeBox);
+
+  // --- Section 3: Message Entrance ------------------------------------------
+  const entranceBox = document.createElement("div");
+  entranceBox.className = "prism-streaming-section";
+  const entranceHead = document.createElement("div");
+  entranceHead.className = "prism-streaming-heading";
+  entranceHead.textContent = "Message Entrance";
+  entranceBox.appendChild(entranceHead);
+
+  const [entranceEnabled, setEntranceEnabled] = createSignal(animSettings.entranceEnabled);
+  const entranceCbRow = document.createElement("label");
+  entranceCbRow.className = "prism-streaming-checkbox";
+  const entranceCb = document.createElement("input");
+  entranceCb.type = "checkbox";
+  entranceCb.checked = animSettings.entranceEnabled;
+  entranceCbRow.appendChild(entranceCb);
+  const entranceCbLbl = document.createElement("span");
+  entranceCbLbl.textContent = "Enable message entrance";
+  entranceCbRow.appendChild(entranceCbLbl);
+  entranceBox.appendChild(entranceCbRow);
+
+  createEffect(() => { entranceCb.checked = entranceEnabled(); });
+  entranceCb.addEventListener("change", () => {
+    const v = entranceCb.checked;
+    setEntranceEnabled(v);
+    animSettings.entranceEnabled = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+  });
+
+  const enterDurSlider = makeSlider("Entrance duration", 50, 400, 10, animSettings.entranceDuration, "ms", (v) => {
+    animSettings.entranceDuration = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+  });
+  entranceBox.appendChild(enterDurSlider.section);
+
+  const liftSlider = makeSlider("Lift distance", 0, 12, 1, animSettings.lift, "px", (v) => {
+    animSettings.lift = v;
+    _prismAnimSettings = animSettings;
+    _saveAnimSettings(animSettings);
+    _syncAnimCssVars();
+  });
+  entranceBox.appendChild(liftSlider.section);
+  animBox.appendChild(entranceBox);
+
+  root.insertBefore(animBox, footer);
 
   // ---- manual ping ---------------------------------------------------------
   // One tiny prompt per model at the push of a button, to see which models are
@@ -2207,6 +2790,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   // screen. Click the heading to open.
   const [keysOpen, setKeysOpenSignal] = createSignal(activeView().keysOpen);
   const setKeysOpen = (v) => { activeView().keysOpen = v; setKeysOpenSignal(v); };
+  const [disabledOpen, setDisabledOpenSignal] = createSignal(activeView().disabledOpen ?? false);
+  const setDisabledOpen = (v) => { activeView().disabledOpen = v; setDisabledOpenSignal(v); };
   keyHead.type = "button";
   keyHead.className = "prism-key-heading";
   insert(keyHead, createComponent(ui.Icon, { get name() { return keysOpen() ? "chevron-down" : "chevron-right"; }, size: "small" }));
@@ -2229,7 +2814,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   root.appendChild(keyBox);
 
   function paintKeysOpen() {
-    keyCaption.textContent = "Keys" + (keys.length ? ` · ${keys.length}` : "");
+    const enabledCount = keys.filter((k) => k.enabled !== false).length;
+    keyCaption.textContent = "Keys" + (keys.length ? ` · ${enabledCount}` : "");
     keyHead.setAttribute("aria-expanded", String(keysOpen()));
     keyBody.style.cssText = `display:${keysOpen() ? "grid" : "none"};gap:8px;padding:2px 4px`;
   }
@@ -2261,12 +2847,17 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       keyList.appendChild(empty);
       return;
     }
-    const rowStyle = "display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto;gap:6px;align-items:center";
 
-    keys.forEach((current, idx) => {
-      const i = idx + 1;
+    const enabledKeys = keys.filter((k) => k.enabled !== false);
+    const disabledKeys = keys.filter((k) => k.enabled === false);
+
+    const enabledStyle = "display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto auto;gap:6px;align-items:center";
+    const disabledStyle = "display:grid;grid-template-columns:minmax(0,1fr) auto auto auto auto auto;gap:6px;align-items:center;opacity:0.55";
+
+    function renderRow(current, isDisabled) {
+      const i = current.index;
       const row = document.createElement("div");
-      row.style.cssText = rowStyle;
+      row.style.cssText = isDisabled ? disabledStyle : enabledStyle;
 
       const [editing, setEditing] = createSignal(false);
       const [revealed, setRevealed] = createSignal(false);
@@ -2292,7 +2883,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
           get type() { return revealed() && !editing() ? "text" : "password"; },
           get value() { return fieldVal(); },
           get placeholder() { return editing() ? "new key" : ""; },
-          get disabled() { return !editing(); },
+          get disabled() { return !editing() || isDisabled; },
           onInput: (v) => { if (editing()) setFieldVal(v); },
           onSubmit: () => { if (editing()) commitEdit(); },
         }));
@@ -2306,7 +2897,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         input.className = "prism-key-field";
         createEffect(() => {
           input.type = revealed() && !editing() ? "text" : "password";
-          input.disabled = !editing();
+          input.disabled = !editing() || isDisabled;
           input.placeholder = editing() ? "new key" : "";
           if (input.value !== fieldVal()) input.value = fieldVal();
         });
@@ -2319,7 +2910,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         fieldWrap.appendChild(input);
       }
 
-      const revealCell = keyActionCell(`Show key ${i}`, {
+      const revealCell = isDisabled ? document.createElement("span") : keyActionCell(`Show key ${i}`, {
         variant: "ghost",
         get disabled() { return editing(); },
         get children() { return revealed() ? "Hide" : "Show"; },
@@ -2331,7 +2922,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
             return;
           }
           try {
-            const r = await fetch(`${keysUrlForActive()}/reveal?slot=${i}`, { cache: "no-store" });
+            const r = await fetch(`${keysUrlForActive()}/reveal?slot=${i}`, { cache: "no-store", headers: { "x-prism-admin": "1" } });
             const j = await r.json();
             if (!r.ok) throw new Error(j.error || "HTTP " + r.status);
             setFieldVal(j.key);
@@ -2342,7 +2933,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         },
       });
 
-      const editCell = keyActionCell(`Edit key ${i}`, {
+      const editCell = isDisabled ? document.createElement("span") : keyActionCell(`Edit key ${i}`, {
         variant: "neutral",
         get children() { return editing() ? "Save" : "Edit"; },
         onClick: () => {
@@ -2357,11 +2948,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
         },
       });
 
-      // Pin the routed session to this key: its requests then follow this key's
-      // windows, which is how two sessions double the available capacity.
       const sid = sessionId();
       const isPinned = !!sid && Number(pins[sid]) === i;
-      const pinCell = keyActionCell(
+      const pinCell = isDisabled ? document.createElement("span") : keyActionCell(
         sid ? `Use key ${i} for this session` : "Open a session first",
         {
           variant: "neutral",
@@ -2376,6 +2965,12 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       );
       if (isPinned) pinCell.setAttribute("data-pinned", "true");
 
+      const toggleCell = keyActionCell(isDisabled ? `Enable key ${i}` : `Disable key ${i}`, {
+        variant: "neutral",
+        children: isDisabled ? "Enable" : "Disable",
+        onClick: () => saveKeys(isDisabled ? { enable: i } : { disable: i }),
+      });
+
       const delCell = keyActionCell(`Remove key ${i}`, {
         variant: "danger",
         children: "×",
@@ -2386,9 +2981,46 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
       row.appendChild(revealCell);
       row.appendChild(editCell);
       row.appendChild(pinCell);
+      row.appendChild(toggleCell);
       row.appendChild(delCell);
-      keyList.appendChild(row);
-    });
+      return row;
+    }
+
+    if (enabledKeys.length === 0) {
+      const none = document.createElement("div");
+      none.textContent = "no enabled keys — add or enable one to use this provider";
+      none.style.cssText = "color:var(--v2-text-text-faint);font-size:11px";
+      keyList.appendChild(none);
+    } else {
+      enabledKeys.forEach((k) => keyList.appendChild(renderRow(k, false)));
+    }
+
+    if (disabledKeys.length > 0) {
+      const disabledBox = document.createElement("div");
+      disabledBox.style.cssText = "display:flex;flex-direction:column;gap:4px;margin-top:4px";
+      const disabledHead = document.createElement("button");
+      disabledHead.type = "button";
+      disabledHead.style.cssText = "display:flex;align-items:center;gap:4px;font-size:11px;color:var(--v2-text-text-muted);background:transparent;border:0;padding:0;cursor:pointer";
+      const disabledChevron = document.createElement("span");
+      disabledChevron.textContent = disabledOpen() ? "▼" : "›";
+      const disabledLabel = document.createElement("span");
+      disabledLabel.textContent = `Disabled (${disabledKeys.length})`;
+      disabledHead.appendChild(disabledChevron);
+      disabledHead.appendChild(disabledLabel);
+      disabledHead.onclick = () => {
+        setDisabledOpen(!disabledOpen());
+        renderKeys();
+      };
+      disabledBox.appendChild(disabledHead);
+
+      if (disabledOpen()) {
+        const disabledList = document.createElement("div");
+        disabledList.style.cssText = "display:flex;flex-direction:column;gap:4px";
+        disabledKeys.forEach((k) => disabledList.appendChild(renderRow(k, true)));
+        disabledBox.appendChild(disabledList);
+      }
+      keyList.appendChild(disabledBox);
+    }
   }
 
   // Add row at the bottom: one field, one button.
@@ -2507,6 +3139,10 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   function th(text, align, title) {
     const el = document.createElement("th");
     el.textContent = text;
+    el.setAttribute("scope", "col");
+    // The compact layout sets table parts to display:block, which can drop
+    // native table semantics in some accessibility trees. Keep them explicit.
+    el.setAttribute("role", "columnheader");
     el.style.cssText = [
       "text-align:" + align,
       "padding:6px 8px",
@@ -2524,6 +3160,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   function td(text, align, opts = {}) {
     const el = document.createElement("td");
     el.textContent = text;
+    el.setAttribute("role", "cell");
     el.style.cssText = [
       "text-align:" + align,
       "padding:6px 8px",
@@ -2543,6 +3180,8 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     const el = td("", align, opts);
     const odo = new Odometer();
     odo.setValue(value);
+    // The odometer itself is aria-hidden; the cell exposes the real value.
+    el.setAttribute("aria-label", String(value ?? ""));
     el.appendChild(odo.el);
     el._odometer = odo;
     return el;
@@ -2558,10 +3197,21 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     if (error) {
       for (const v of Object.values(cardValues)) v.setValue("—");
       footer.textContent = "";
-      const row = document.createElement("div");
-      row.textContent = "proxy offline: " + error;
-      row.style.cssText = "color:var(--v2-text-text-muted);padding:8px 0";
-      table.appendChild(row);
+      // A <div> cannot be a child of <table>; browsers foster-parent it and
+      // the message never appears where the table was. Use a real cell.
+      const tbody = document.createElement("tbody");
+      tbody.setAttribute("role", "rowgroup");
+      const row = document.createElement("tr");
+      row.setAttribute("role", "row");
+      const cell = document.createElement("td");
+      cell.setAttribute("role", "cell");
+      cell.colSpan = COLUMNS.length;
+      cell.textContent = "Prism proxy unreachable — check that it is running, then refresh.";
+      cell.title = error;
+      cell.style.cssText = "color:var(--v2-text-text-muted);padding:8px 0";
+      row.appendChild(cell);
+      tbody.appendChild(row);
+      table.appendChild(tbody);
       return;
     }
     if (!data) {
@@ -2588,12 +3238,15 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     cardValues.cost.setValue(money(w.cost));
 
     const thead = document.createElement("thead");
+    thead.setAttribute("role", "rowgroup");
     const hr = document.createElement("tr");
+    hr.setAttribute("role", "row");
     for (const c of COLUMNS) hr.appendChild(th(c.label, c.align, c.title));
     thead.appendChild(hr);
     table.appendChild(thead);
 
     const body = document.createElement("tbody");
+    body.setAttribute("role", "rowgroup");
     const rowsSrc = selectedKey === "all" ? ((data.models && data.models[win]) || {}) : (perKey ? perKey.models : {});
     const rows = Object.entries(rowsSrc || {}).filter(([, m]) => m.requests > 0)
       .sort((a, b) => (b[1].cost || 0) - (a[1].cost || 0) || (b[1].output || 0) - (a[1].output || 0));
@@ -2601,6 +3254,7 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
     showUnused();
     for (const [name, m] of rows) {
       const tr = document.createElement("tr");
+      tr.setAttribute("role", "row");
       // Model cell tooltip: the API id plus the rates used for the cost column.
       const p = (data.pricing || {})[name];
       const priceTitle = p
@@ -2624,7 +3278,9 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
 
     // totals
     const tfoot = document.createElement("tfoot");
+    tfoot.setAttribute("role", "rowgroup");
     const tr = document.createElement("tr");
+    tr.setAttribute("role", "row");
     tr.style.background = "var(--v2-background-bg-layer-01)";
     const sumReq = rows.reduce((n, [, m]) => n + (m.requests || 0), 0);
     tr.appendChild(td("Total", "left", { strong: true, last: true }));
@@ -2752,7 +3408,13 @@ function buildPanel(ui, endpoint, refreshMs, headingText, getSessionId, getSessi
   }
 
   const timer = setInterval(refresh, refreshMs);
-  onCleanup(() => { clearInterval(timer); clearTimeout(copyTimer); catalogAbort.abort(); });
+  onCleanup(() => {
+    clearInterval(timer);
+    clearTimeout(copyTimer);
+    catalogAbort.abort();
+    if (_prismAnimObserver) { _prismAnimObserver.disconnect(); _prismAnimObserver = null; }
+    if (_prismAnimRaf) { cancelAnimationFrame(_prismAnimRaf); _prismAnimRaf = 0; }
+  });
   paint();
   refresh(true);
   return root;
@@ -2798,17 +3460,17 @@ module.exports = {
         gatewaySave: (payload) => {
           const body = payload || {};
           return ctx.client.rpc(panelRpc).gatewaySave(body)
-            .catch(() => httpJson(`${baseOrigin}/gateways`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+            .catch(() => httpJson(`${baseOrigin}/gateways`, { method: "POST", headers: { "content-type": "application/json", "x-prism-admin": "1" }, body: JSON.stringify(body) }));
         },
         gatewayDelete: (payload) => {
           const body = payload || {};
           return ctx.client.rpc(panelRpc).gatewayDelete(body)
-            .catch(() => httpJson(`${baseOrigin}/gateways/${encodeURIComponent(body.id || "")}`, { method: "DELETE" }));
+            .catch(() => httpJson(`${baseOrigin}/gateways/${encodeURIComponent(body.id || "")}`, { method: "DELETE", headers: { "x-prism-admin": "1" } }));
         },
         gatewayModels: (payload) => {
           const body = payload || {};
           return ctx.client.rpc(panelRpc).gatewayModels(body)
-            .catch(() => httpJson(`${baseOrigin}/gateways/discover`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+            .catch(() => httpJson(`${baseOrigin}/gateways/discover`, { method: "POST", headers: { "content-type": "application/json", "x-prism-admin": "1" }, body: JSON.stringify(body) }));
         },
         usage: (input) => {
           const arg = input && input.gateway ? { gateway: input.gateway } : {};
@@ -2826,12 +3488,24 @@ module.exports = {
         keysUpdate: (payload) => {
           const body = payload || {};
           return ctx.client.rpc(panelRpc).keysUpdate(body)
-            .catch(() => httpJson(gwUrl("/keys", body.gateway), { method: "POST", body: JSON.stringify(body) }));
+            .catch(() => httpJson(gwUrl("/keys", body.gateway), { method: "POST", headers: { "x-prism-admin": "1" }, body: JSON.stringify(body) }));
         },
         ping: (input) => {
           const body = input || {};
           return ctx.client.rpc(panelRpc).ping(body)
-            .catch(() => httpJson(gwUrl("/ping", body.gateway), { method: "POST", body: JSON.stringify(body) }));
+            .catch(() => httpJson(gwUrl("/ping", body.gateway), { method: "POST", headers: { "x-prism-admin": "1" }, body: JSON.stringify(body) }));
+        },
+        pacing: (input) => {
+          const arg = input || {};
+          const url = gwUrl("/pacing", arg.gateway);
+          if (arg.method === "POST") {
+            return httpJson(url, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(arg.body || {}),
+            });
+          }
+          return httpJson(url);
         },
       };
       let lastFocus, renewed = 0;

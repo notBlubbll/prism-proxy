@@ -51,6 +51,91 @@ function normalizeVariants(variants) {
   return out;
 }
 
+// Fields the upstream catalog omits or reports inconsistently. `image` is
+// whether the model actually accepts image input; `efforts` replaces
+// OpenCode's default low/medium/high picker with the levels the endpoint
+// really accepts. Probed live on 2026-12-18 through the Prism proxy.
+const PRISM_MODEL_OVERRIDES = new Map([
+  // Always-thinking GLM 5.3+/5.4 deployments reject anything outside these
+  // three (medium/minimal intermittently return code 1210); GLM 5.2/5.3 only
+  // see text. 5.3-flash and 5.4 do read images.
+  ["z/glm-5.2", { image: false, efforts: ["low", "high", "max"] }],
+  ["z/glm-5.3", { image: false, efforts: ["low", "high", "max"] }],
+  ["z/glm-5.3-flash", { image: true, efforts: ["low", "high", "max"] }],
+  ["z/glm-5.3-flashx", { image: false, efforts: ["low", "high", "max"] }],
+  ["z/glm-5.4", { image: true, efforts: ["low", "high", "max"] }],
+  ["gpt-6.1-terra", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
+  ["gpt-6-astra", { image: true, efforts: ["low", "medium", "high", "xhigh", "max"] }],
+  ["gpt-6-sol", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
+  ["gpt-6-luna", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
+  ["gpt-oss-120b", { image: false, efforts: ["low", "medium", "high"] }],
+  ["gpt-oss-20b", { image: false, efforts: ["low", "medium", "high"] }],
+  ["gpt-3.5-turbo", { image: false }],
+  ["gemini-4-helium", { name: "Gemini 4 Helium", image: true, efforts: ["minimal", "low", "medium", "high", "xhigh"], limit: { context: 1048576, output: 65536 } }],
+  // Opus 4.5 supports classic extended thinking, not adaptive/effort. The
+  // default is a moderate budget; the variants expose off and larger budgets.
+  ["claude-opus-4-5", {
+    image: true,
+    settings: { thinking: { type: "enabled", budgetTokens: 16000 } },
+    variants: [
+      { id: "none", settings: { thinking: { type: "disabled" } } },
+      { id: "low", settings: { thinking: { type: "enabled", budgetTokens: 4096 } } },
+      { id: "medium", settings: { thinking: { type: "enabled", budgetTokens: 8192 } } },
+      { id: "high", settings: { thinking: { type: "enabled", budgetTokens: 16000 } } },
+      { id: "max", settings: { thinking: { type: "enabled", budgetTokens: 24000 } } },
+    ],
+  }],
+  ["qwen3.8-27b", { image: true }],
+]);
+
+// Pull the capability/thinking facts out of the proxy's /v1/models entries,
+// which wrap most metadata under `metadata` rather than at the top level.
+function catalogEntryInfo(entry) {
+  if (!entry || typeof entry !== "object") return {};
+  const md = entry.metadata && typeof entry.metadata === "object" ? entry.metadata : {};
+  const info = {};
+  const modalities = Array.isArray(md.modalities?.input) ? md.modalities.input
+    : Array.isArray(entry.modalities?.input) ? entry.modalities.input
+    : Array.isArray(entry.capabilities?.input) ? entry.capabilities.input : null;
+  if (modalities) info.image = modalities.includes("image");
+  else if (typeof md.attachment === "boolean") info.image = md.attachment;
+  else if (typeof entry.image === "boolean") info.image = entry.image;
+  const opts = Array.isArray(md.reasoning_options) ? md.reasoning_options : [];
+  const effort = opts.find(o => o?.type === "effort" && Array.isArray(o.values));
+  if (effort?.values?.length) info.efforts = effort.values.slice();
+  else if (Array.isArray(entry.reasoning_levels) && entry.reasoning_levels.length) info.efforts = entry.reasoning_levels.slice();
+  if (typeof md.name === "string" && md.name.trim()) info.name = md.name.trim();
+  return info;
+}
+
+function applyModelOverride(model, override) {
+  if (!model || !override) return;
+  if (typeof override.image === "boolean") {
+    const caps = model.capabilities = { ...(model.capabilities || {}) };
+    const cur = Array.isArray(caps.input) ? caps.input.slice() : ["text"];
+    if (!cur.includes("text")) cur.unshift("text");
+    caps.input = override.image
+      ? (cur.includes("image") ? cur : [...cur, "image"])
+      : cur.filter((x) => x !== "image");
+  }
+  if (Array.isArray(override.efforts) && override.efforts.length) {
+    const efforts = override.efforts.slice();
+    model.capabilities = {
+      ...(model.capabilities || {}),
+      reasoning: { ...(model.capabilities?.reasoning || {}), supported: true, effort: efforts.slice() },
+    };
+    model.variants = efforts.map(effort => ({ id: effort, settings: { reasoningEffort: effort } }));
+  }
+  if (Array.isArray(override.variants) && override.variants.length) {
+    model.variants = structuredClone(override.variants);
+  }
+  if (override.settings && typeof override.settings === "object") {
+    model.settings = { ...(model.settings || {}), ...structuredClone(override.settings) };
+  }
+  if (override.name) model.name = override.name;
+  if (override.limit) model.limit = { ...(model.limit || {}), ...override.limit };
+}
+
 function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
   const lookupPool = pkg === MESSAGES ? ["anthropic", "openai"] : ["openai", "anthropic"];
   let template = null;
@@ -78,7 +163,7 @@ function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
   const variants = metaVariants.length
     ? metaVariants
     : (template?.variants ? structuredClone(template.variants) : []);
-  return {
+  const info = {
     id: modelID,
     modelID,
     providerID,
@@ -92,6 +177,12 @@ function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
     enabled: true,
     limit,
   };
+  const fixed = PRISM_MODEL_OVERRIDES.get(modelID);
+  if (fixed) {
+    applyModelOverride(info, fixed);
+    if (displayName && fixed.name) info.name = displayName;
+  }
+  return info;
 }
 
 function enrichExistingModel(model, meta) {
@@ -125,26 +216,73 @@ const rootChat = new Map([
   ...["deepseek-v4-flash", "deepseek-v4-pro", "Kimi-K2.6", "Kimi-K2.7-Code", "grok-4.7"].map(id => [id, CHAT]),
   ...["fas/deepseek-v4.1-flash-1017", "fas/glm-5.2", "fas/glm-5.3-flash", "fas/qwen-3.8-27b-uncensored",
     "prism/auto", "prism/auto-human", "prism/caveman"].map(id => [id, CHAT]),
+  // Listed by the upstream root catalog without capability metadata, so without
+  // an entry here chatCatalog() filters them out and the model never reaches
+  // OpenCode's picker.
+  ...["gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna", "muse-ember-1.1"].map(id => [id, RESPONSES]),
+  ...["z/glm-5.2", "z/glm-5.3", "z/glm-5.3-flash", "z/glm-5.3-flashx", "z/glm-5.4"].map(id => [id, CHAT]),
   ["prism/auto-jb", MESSAGES],
 ]);
 
+// Display names for catalog-only models whose upstream id is not a label.
+const CATALOG_NAMES = new Map([
+  ["z/glm-5.2", "GLM-5.2"],
+  ["z/glm-5.3", "GLM-5.3"],
+  ["z/glm-5.3-flash", "GLM-5.3 Flash"],
+  ["z/glm-5.3-flashx", "GLM-5.3 FlashX"],
+  ["z/glm-5.4", "GLM-5.4"],
+]);
+
+// The gateway's catalog does not set capabilities.chat_completion on most
+// entries, so a missing capability means "unknown", not "not a chat model".
+// Trust metadata when it exists and reject clear non-chat entries; everything
+// else is a session model the picker should offer.
+const NON_CHAT_ID = /(^|[-_/])(embed|embedding|whisper|tts|audio|video|moderation|rerank|image)([-_/]|$)/i;
+
+function isChatCatalogEntry(entry) {
+  const id = entry?.id;
+  if (typeof id !== "string") return false;
+  // "/" is allowed so upstream-native ids like "prism/auto-jb" pass through unmangled.
+  if (!/^[\w][\w./-]*$/.test(id) || entry.lifecycle_status === "deprecated") return false;
+  if (entry.status && entry.status !== "succeeded") return false;
+  if (entry.deprecation?.inference && entry.deprecation.inference <= Date.now() / 1000) return false;
+  const chat = entry.capabilities?.chat_completion;
+  if (chat === false) return false;
+  const output = entry.metadata?.modalities?.output;
+  if (Array.isArray(output) && !output.includes("text")) return false;
+  if (chat === true) return true;
+  if (NON_CHAT_ID.test(id)) return false;
+  return true;
+}
+
 function chatCatalog(entries) {
   if (!Array.isArray(entries)) throw new Error("Invalid Prism model catalog");
-  const ids = new Set();
-  for (const entry of entries) {
-    const id = entry?.id;
-    // "/" is allowed so upstream-native ids like "prism/auto-jb" (a root-alias
-    // router model, routed by index.js's ROOT_MODELS) pass through unmangled.
-    if (typeof id !== "string" || !/^[\w][\w./-]*$/.test(id) || entry.lifecycle_status === "deprecated") continue;
-    if (entry.status && entry.status !== "succeeded") continue;
-    if (entry.deprecation?.inference && entry.deprecation.inference <= Date.now() / 1000) continue;
-    const chat = entry.capabilities?.chat_completion;
-    if (chat === true || (chat == null && rootChat.has(id))) ids.add(id);
-  }
+  const ids = new Set(entries.filter(isChatCatalogEntry).map(entry => entry.id));
   return [...ids].filter(id => {
     const alias = id.replace(/-\d{4}-\d{2}-\d{2}(?=-|$)/, "");
     return alias === id || !ids.has(alias);
   }).sort();
+}
+
+function catalogEntryMap(entries) {
+  const map = new Map();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (typeof entry?.id === "string" && !map.has(entry.id)) map.set(entry.id, entry);
+  }
+  return map;
+}
+
+// Pick the request shape a catalog model speaks. Known root aliases win, then
+// the catalog's own family/provider metadata, then the id heuristics that
+// predate that metadata.
+function adapterFor(id, entry) {
+  const known = rootChat.get(id);
+  if (known) return known;
+  const family = String(entry?.metadata?.family || "").toLowerCase();
+  const provider = String(entry?.metadata?.provider || "").toLowerCase();
+  if (family.startsWith("claude") || /claude/i.test(id) || provider === "anthropic") return MESSAGES;
+  if ((family.startsWith("gpt") && !family.startsWith("gpt-oss")) || /^gpt-[56](?:[.-]|$)/.test(id)) return RESPONSES;
+  return CHAT;
 }
 
 const catalogRpc = { id: "prism.catalog", events: {}, methods: {
@@ -171,9 +309,14 @@ const schedulingRpc = { id: "prism.scheduling", events: {}, methods: {
 // pair, e.g. Opus "4.5") does not — only the latter has evidence of needing the
 // classic style, and we have none that the bare-major form also does.
 function isAdaptiveThinkingId(id) {
-  // Bare major (e.g., claude-sonnet-5) and sonnet major-minor (e.g., claude-sonnet-4-6)
-  // both support adaptive thinking. Opus major-minor (e.g., claude-opus-4-5) does not.
-  return /-\d+$/.test(id) && (!/-\d+-\d+$/.test(id) || /-sonnet-\d+-\d+$/.test(id));
+  // The id may carry a gateway prefix (blind/claude-opus-5-5).
+  const base = String(id).split("/").pop();
+  // Claude 5 and later always serve adaptive thinking, including Opus 5.5.
+  const version = /^claude-[a-z]+-(\d+)(?:-\d+)?$/.exec(base);
+  if (version && Number(version[1]) >= 5) return true;
+  // Keep the older rules: bare major (claude-sonnet-5) and sonnet major-minor
+  // (claude-sonnet-4-6) support adaptive thinking; Opus 4.5 does not.
+  return /-\d+$/.test(base) && (!/-\d+-\d+$/.test(base) || /-sonnet-\d+-\d+$/.test(base));
 }
 const ADAPTIVE_THINKING_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -317,6 +460,7 @@ export default {
     const cacheKey = `chat-catalog-v1:${endpoint.href}`;
     const saved = await ctx.storage.get(cacheKey);
     let ids = Array.isArray(saved) ? saved : [];
+    let catalogMeta = new Map();
     const stop = new AbortController();
     let inFlight;
 
@@ -328,6 +472,22 @@ export default {
     // opencode.json (or needing OpenCode's removed built-in custom OpenAI flow).
     if (typeof ctx.provider?.transform === "function") {
       await ctx.provider.transform((editor) => {
+        // Correct image/thinking capabilities on the hand-configured prism
+        // models too. A model.transform update alone leaves capabilities.input
+        // from opencode.json in place for already configured entries, so apply
+        // the same overrides to the provider's model map here first.
+        const primary = editor.get?.("prism");
+        if (primary && primary.models && typeof primary.models.forEach === "function" && typeof editor.models?.set === "function") {
+          const merged = new Map();
+          primary.models.forEach((m, k) => {
+            const model = structuredClone(m);
+            const id = model?.id || model?.modelID || k;
+            const override = PRISM_MODEL_OVERRIDES.get(id);
+            if (override) applyModelOverride(model, override);
+            merged.set(k, model);
+          });
+          editor.models.set("prism", [...merged.values()]);
+        }
         for (const gw of activeGateways()) {
           if (gw.primary) continue;
           const pkg = PROTOCOL_PACKAGES[gw.protocol] || CHAT;
@@ -391,6 +551,12 @@ export default {
     }
 
     await ctx.model.transform(editor => {
+      const overrideFor = (id) => {
+        const base = catalogEntryInfo(catalogMeta.get(id));
+        const fixed = PRISM_MODEL_OVERRIDES.get(id);
+        const merged = fixed ? { ...base, ...fixed } : base;
+        return Object.keys(merged).length ? merged : null;
+      };
       // Also apply discovered metadata (variants, limits, image support) for
       // non-primary gateways during model.transform. This ensures models loaded
       // from opencode.json(c) — including aliased IDs whose `modelID` points at
@@ -449,22 +615,30 @@ export default {
         });
       }
       for (const id of ids) {
-        const adapter = rootChat.get(id) || (/^gpt-[56](?:[.-]|$)/.test(id) ? RESPONSES : CHAT);
+        const adapter = adapterFor(id, catalogMeta.get(id));
         const adaptive = adapter === MESSAGES && isAdaptiveThinkingId(id);
         const kimiReasoning = KIMI_REASONING_MODELS.test(id);
         const deepseekReasoning = DEEPSEEK_REASONING_MODELS.test(id);
+        const override = overrideFor(id);
         if (editor.get("prism", id)) {
           // Keep user settings, including disabled entries, but repair the adaptive
           // shape a bare-major Claude model needs to accept an effort field.
+          const pretty = CATALOG_NAMES.get(id);
+          if (pretty) editor.update("prism", id, (model) => {
+            // Only rename an auto-added entry (still named after its raw id);
+            // a name the user chose stays.
+            if (!model.name || model.name === id) model.name = pretty;
+          });
           if (adaptive) editor.update("prism", id, applyAdaptiveThinking);
           if (kimiReasoning) editor.update("prism", id, applyKimiReasoning);
           if (deepseekReasoning) editor.update("prism", id, applyDeepseekReasoning);
+          if (override) editor.update("prism", id, (model) => applyModelOverride(model, override));
           continue;
         }
         const template = editor.provider.get(adapter === MESSAGES ? "anthropic" : "openai")?.models.get(id);
         editor.update("prism", id, model => {
           model.package = adapter;
-          model.name = template?.name || id;
+          model.name = CATALOG_NAMES.get(id) || template?.name || id;
           if (template) {
             model.limit = structuredClone(template.limit);
             model.cost = structuredClone(template.cost);
@@ -474,6 +648,7 @@ export default {
           if (adaptive) applyAdaptiveThinking(model);
           if (kimiReasoning) applyKimiReasoning(model);
           if (deepseekReasoning) applyDeepseekReasoning(model);
+          if (override) applyModelOverride(model, override);
         });
       }
     });
@@ -486,9 +661,14 @@ export default {
     listeners.add(onGatewaysChanged);
 
     async function readCatalog() {
-      const response = await fetch(endpoint, { cache: "no-store", redirect: "error", signal: AbortSignal.any([stop.signal, AbortSignal.timeout(10000)]) });
+      // 30s, not 10: the proxy's /v1/models waits out a 10s upstream fetch and
+      // then appends the root catalog (another 5s), so a 10s client timeout
+      // always fired first and the model catalog never refreshed.
+      const response = await fetch(endpoint, { cache: "no-store", redirect: "error", signal: AbortSignal.any([stop.signal, AbortSignal.timeout(30000)]) });
       if (!response.ok) throw new Error(`Prism catalog returned HTTP ${response.status}`);
-      const next = chatCatalog((await response.json()).data);
+      const entries = (await response.json()).data;
+      const next = chatCatalog(entries);
+      catalogMeta = catalogEntryMap(entries);
       if (JSON.stringify(next) !== JSON.stringify(ids)) {
         const old = ids;
         ids = next;

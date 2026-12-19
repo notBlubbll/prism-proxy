@@ -25,6 +25,7 @@ async function loadProxyModule(t, { upstream = "http://127.0.0.1:1/doway/v1" } =
   await copyFile(new URL("../queue-policy.mjs", import.meta.url), join(dir, "queue-policy.mjs"));
   await mkdir(join(dir, "server"), { recursive: true });
   await copyFile(new URL("../server/usage.js", import.meta.url), join(dir, "server", "usage.js"));
+  await copyFile(new URL("../server/image-tool.js", import.meta.url), join(dir, "server", "image-tool.js"));
   await copyFile(new URL("../server/gateway-config.js", import.meta.url), join(dir, "server", "gateway-config.js"));
   await copyFile(new URL("../server/auto-router.js", import.meta.url), join(dir, "server", "auto-router.js"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -138,4 +139,36 @@ test("keysList RPC output contains no undefined fields (strict JSON schema)", as
   };
   walk(keys);
   assert.ok(keys.sessions.some((s) => s.id === "ses_json_check"));
+});
+
+test("series RPC bins a window's requests by time", async (t) => {
+  const { impl } = await loadProxyModule(t);
+  assert.equal(typeof impl.series, "function", "setup() registers a series method on the panel RPC");
+  const store = globalThis.__prismUsage;
+  const hour = 3600_000;
+  const now = Date.now();
+  // Compare against a baseline taken just before seeding, so records left by
+  // other tests in this process cannot change the expected per-bin deltas.
+  const base = await impl.series({ window: "24h", bins: 4 });
+  const rec = (at, m, i, o) => ({ t: at, m, k: 0, i, o, r: 0, c: 0, ms: 1000, ttft: 100, gm: 0, sr: 0 });
+  const seeded = [
+    rec(now - 23 * hour, "z/glm-5.4", 1000, 100),
+    rec(now - 20 * hour, "z/glm-5.4", 3000, 300),
+    rec(now - 10 * hour, "claude-opus-4-5", 5000, 500),
+    rec(now - 1 * hour, "gpt-6-sol", 400, 40),
+  ];
+  store.records.push(...seeded);
+  t.after(() => { store.records = store.records.filter((r) => !seeded.includes(r)); });
+
+  const out = await impl.series({ window: "24h", bins: 4 });
+  const delta = (i, key) => +(out.bins[i][key] - base.bins[i][key]).toFixed(6);
+  assert.equal(out.window, "24h");
+  assert.equal(out.bins.length, 4);
+  assert.deepEqual([0, 1, 2, 3].map((i) => delta(i, "requests")), [2, 0, 1, 1], "requests land in the bin their timestamp falls in");
+  assert.deepEqual([0, 1, 2, 3].map((i) => delta(i, "tokens")), [4400, 0, 5500, 440], "tokens are input + output");
+  assert.equal(delta(2, "cost"), 0.0375, "cost uses the same per-record pricing as the usage report");
+  assert.equal(out.bins[0].model, "z/glm-5.4", "a bin names its token-dominant model");
+  assert.equal(out.bins[2].model, "claude-opus-4-5");
+  assert.equal(out.bins[3].model, "gpt-6-sol");
+  assert.equal(await impl.series({ window: "nope" }), null, "an unknown window yields null instead of throwing");
 });

@@ -2,6 +2,67 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import plugin from "../server/usage.js";
 
+test("Model overrides assign image support and accepted reasoning levels", async t => {
+  const catalog = [
+    { id: "z/glm-5.4" },
+    { id: "z/glm-5.2" },
+    { id: "z/glm-5.3-flash" },
+    { id: "gemini-4-helium" },
+    { id: "claude-opus-4-5" },
+    { id: "gpt-3.5-turbo" },
+    { id: "gpt-oss-120b", metadata: { attachment: false, modalities: { input: ["text"], output: ["text"] }, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] } },
+    { id: "gpt-6-astra" },
+  ];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: catalog }));
+  const storage = new Map();
+  const models = {};
+  const configured = new Map();
+  let transform;
+  const implementations = {};
+  const ctx = {
+    model: { transform: async callback => { transform = callback; }, reload: async () => {} },
+    rpc: { register: async (definition, implementation) => { implementations[definition.id] = implementation; } },
+    command: { transform: async callback => callback({ add: () => {} }) },
+    storage: {
+      get: async key => structuredClone(storage.get(key)),
+      set: async (key, value) => storage.set(key, structuredClone(value)),
+    },
+    session: { hook: async () => {} },
+  };
+  const dispose = await plugin.setup(ctx);
+  t.after(dispose);
+  await implementations["prism.catalog"].sync();
+  transform({
+    provider: { get: id => (id === "prism" ? { models: configured } : undefined) },
+    list: providerID => (providerID === "prism" ? Object.values(models) : []),
+    get: (_providerID, id) => models[id],
+    update: (_providerID, id, callback) => callback(models[id] ??= {}),
+    remove: (_providerID, id) => { delete models[id]; },
+  });
+
+  assert.deepEqual(models["z/glm-5.4"].variants.map(v => v.id), ["low", "high", "max"]);
+  assert.ok(models["z/glm-5.4"].capabilities.input.includes("image"), "GLM 5.4 reads images");
+  assert.ok(models["z/glm-5.3-flash"].capabilities.input.includes("image"), "GLM 5.3 Flash reads images");
+  assert.ok(!models["z/glm-5.2"].capabilities.input.includes("image"), "GLM 5.2 is text-only");
+  assert.deepEqual(models["z/glm-5.2"].variants.map(v => v.id), ["low", "high", "max"]);
+
+  const helium = models["gemini-4-helium"];
+  assert.equal(helium.name, "Gemini 4 Helium");
+  assert.ok(helium.capabilities.input.includes("image"));
+  assert.deepEqual(helium.variants.map(v => v.id), ["minimal", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(helium.limit, { context: 1048576, output: 65536 });
+
+  assert.ok(!models["gpt-3.5-turbo"].capabilities.input.includes("image"));
+  assert.ok(!models["gpt-oss-120b"].capabilities.input.includes("image"));
+  assert.deepEqual(models["gpt-oss-120b"].variants.map(v => v.id), ["low", "medium", "high"]);
+  assert.deepEqual(models["gpt-6-astra"].variants.map(v => v.id), ["low", "medium", "high", "xhigh", "max"]);
+
+  const opus = models["claude-opus-4-5"];
+  assert.deepEqual(opus.settings.thinking, { type: "enabled", budgetTokens: 16000 });
+  assert.deepEqual(opus.variants.map(v => v.id), ["none", "low", "medium", "high", "max"]);
+  assert.deepEqual(opus.variants.find(v => v.id === "none").settings.thinking, { type: "disabled" });
+});
+
 test("Existing bare-major Claude models are repaired to adaptive thinking with xhigh", async t => {
   const catalog = ["claude-sonnet-5", "prism/auto"];
   t.mock.method(globalThis, "fetch", async () => Response.json({
@@ -61,4 +122,54 @@ test("Existing bare-major Claude models are repaired to adaptive thinking with x
   assert.equal(sonnet.compatibility.supportsEffortUpdates, true);
   assert.deepEqual(sonnet.capabilities.reasoning.effort, ["low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(sonnet.variants.map(variant => variant.id), ["low", "medium", "high", "xhigh", "max"]);
+});
+
+test("Every chat model the gateway lists reaches the picker and the unused-models catalog", async t => {
+  const catalog = [
+    { id: "blind/claude-opus-5-5", metadata: { family: "claude-opus", provider: "anthropic", modalities: { input: ["text", "image"], output: ["text"] } } },
+    { id: "gpt-6-astra", metadata: { family: "gpt-astra", provider: "openai", tool_call: true, modalities: { input: ["text", "image"], output: ["text"] } } },
+    { id: "qwen3.8-27b", context_length: 131072, pricing: { prompt: "0.0000008", completion: "0.000004" } },
+    { id: "blind/and/slow/claude-fable-5-2", metadata: { family: "claude-fable", provider: "anthropic", modalities: { input: ["text", "image"], output: ["text"] } } },
+    { id: "brand-new-chat", metadata: { modalities: { input: ["text"], output: ["text"] } } },
+    { id: "gpt-image-2", metadata: { family: "gpt-image", tool_call: false, modalities: { input: ["text", "image"], output: ["image"] } } },
+  ];
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: catalog }));
+  const storage = new Map();
+  const models = {};
+  const configured = new Map();
+  let transform;
+  const implementations = {};
+  const ctx = {
+    model: { transform: async callback => { transform = callback; }, reload: async () => {} },
+    rpc: { register: async (definition, implementation) => { implementations[definition.id] = implementation; } },
+    command: { transform: async callback => callback({ add: () => {} }) },
+    storage: {
+      get: async key => structuredClone(storage.get(key)),
+      set: async (key, value) => storage.set(key, structuredClone(value)),
+    },
+    session: { hook: async () => {} },
+  };
+  const dispose = await plugin.setup(ctx);
+  t.after(dispose);
+
+  const synced = await implementations["prism.catalog"].sync();
+  for (const id of ["gpt-6-astra", "qwen3.8-27b", "blind/and/slow/claude-fable-5-2", "brand-new-chat"]) {
+    assert.ok(synced.includes(id), `${id} must be available to the panel's unused-models list`);
+  }
+  assert.ok(!synced.includes("gpt-image-2"), "an image-only model is not a chat model");
+
+  transform({
+    provider: { get: id => (id === "prism" ? { models: configured } : undefined) },
+    list: providerID => (providerID === "prism" ? Object.values(models) : []),
+    get: (_providerID, id) => models[id],
+    update: (_providerID, id, callback) => callback(models[id] ??= {}),
+    remove: (_providerID, id) => { delete models[id]; },
+  });
+  assert.equal(models["gpt-6-astra"].package, "@opencode/ai/providers/openai-compatible/responses");
+  assert.equal(models["qwen3.8-27b"].package, "@opencode/ai/providers/openai-compatible");
+  assert.equal(models["blind/and/slow/claude-fable-5-2"].package, "@opencode/ai/providers/anthropic-compatible");
+  assert.equal(models["gpt-image-2"], undefined);
+  const opus = models["blind/claude-opus-5-5"];
+  assert.deepEqual(opus.settings.thinking, { type: "adaptive", display: "summarized" }, "Claude 5.x keeps adaptive thinking even behind an alias");
+  assert.deepEqual(opus.variants.map(variant => variant.id), ["low", "medium", "high", "xhigh", "max"]);
 });

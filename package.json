@@ -8,12 +8,13 @@
   "exports": {
     ".": "./index.js",
     "./server": "./index.js",
-    "./gui-experimental": "./gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "index.js",
     "queue-policy.mjs",
     "server",
+    "gui",
     "gui-experimental.cjs",
     "keys.json.example",
     "README.md"
