@@ -64,10 +64,7 @@ const PRISM_MODEL_OVERRIDES = new Map([
   ["z/glm-5.3-flash", { image: true, efforts: ["low", "high", "max"] }],
   ["z/glm-5.3-flashx", { image: false, efforts: ["low", "high", "max"] }],
   ["z/glm-5.4", { image: true, efforts: ["low", "high", "max"] }],
-  ["gpt-6.1-terra", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
   ["gpt-6-astra", { image: true, efforts: ["low", "medium", "high", "xhigh", "max"] }],
-  ["gpt-6-sol", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
-  ["gpt-6-luna", { image: true, efforts: ["none", "low", "medium", "high", "xhigh", "max"] }],
   ["gpt-oss-120b", { image: false, efforts: ["low", "medium", "high"] }],
   ["gpt-oss-20b", { image: false, efforts: ["low", "medium", "high"] }],
   ["gpt-3.5-turbo", { image: false }],
@@ -269,7 +266,7 @@ const rootChat = new Map([
   // Listed by the upstream root catalog without capability metadata, so without
   // an entry here chatCatalog() filters them out and the model never reaches
   // OpenCode's picker.
-  ...["gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna", "muse-ember-1.1"].map(id => [id, RESPONSES]),
+  ...["muse-ember-1.1"].map(id => [id, RESPONSES]),
   ...["z/glm-5.2", "z/glm-5.3", "z/glm-5.3-flash", "z/glm-5.3-flashx", "z/glm-5.4"].map(id => [id, CHAT]),
   ["prism/auto-jb", MESSAGES],
 ]);

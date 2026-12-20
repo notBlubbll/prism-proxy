@@ -97,11 +97,9 @@ const ROOT_MODELS = new Map([
   ["fas/glm-5.3-flash", "/chat/completions"], ["fas/qwen-3.8-27b-uncensored", "/chat/completions"],
   ["prism/auto", "/chat/completions"], ["prism/auto-human", "/chat/completions"],
   ["prism/caveman", "/chat/completions"],
-  ["gpt-6.1-terra", "/responses"], ["gpt-6-sol", "/responses"], ["gpt-6-luna", "/responses"],
   ["gpt-6-astra", "/responses"],
   ["blind/gpt-6.2-sol", "/responses"],
   ["blind/and/slow/claude-fable-5-2", "/chat/completions"], ["blind/and/sometimes/slow/claude-opus-5-5", "/chat/completions"],
-  ["blind/claude-opus-5-5", "/chat/completions"],
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
   ["z/glm-5.3-flash", "/chat/completions"], ["z/glm-5.4", "/chat/completions"],
   // Confirmed live (2026-11-30): only reachable at the bare root path (not
@@ -114,8 +112,7 @@ const ROOT_MODELS = new Map([
   // bare root path. On /doway/v1 they answer with the same Azure-APIM-style
   // 401 as above. Both /v1/responses and /v1/chat/completions work; the map
   // value is the shape the panel's ping uses.
-  ["gpt-6-sol", "/chat/completions"], ["gpt-6.1-terra", "/chat/completions"],
-  ["gpt-6-luna", "/chat/completions"], ["muse-ember-1.1", "/chat/completions"],
+  ["muse-ember-1.1", "/chat/completions"],
   // Same root-only family (2026-12-10): chat/completions returns 200 at the
   // bare root and the Azure-APIM 401 behind /doway/v1.
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
@@ -4562,7 +4559,7 @@ function rewriteModel(body, model) {
 // client may still send so a session started before a config change keeps working.
 function normalizeClaudeThinking(body, model) {
   // Claude 5 and later serve adaptive thinking; the id may carry a gateway
-  // prefix (blind/claude-opus-5-5), so judge the base id's major version.
+  // prefix (gateway/claude-opus-5-5), so judge the base id's major version.
   const match = /^claude-[a-z]+-(\d+)(?:-\d+)?$/.exec(baseModelId(model));
   if (!match || Number(match[1]) < 5) return body;
   let json;
@@ -5224,8 +5221,8 @@ export default {
     // bundle in-place keeps reading the live instance's real state while
     // picking up the new multi-gateway handler implementations immediately on
     // file-watcher reload.
-    // v4: usageReport's pricing table changed (blind/claude-opus-5-5), so a
-    // reload must refresh the reporters instead of keeping the old closures.
+    // v4: usageReport's pricing table changed, so a reload must refresh the
+    // reporters instead of keeping the old closures.
     // v5: adds seriesReport (and the plan-limits reporter), so a reload from an
     // older bundle serves the new RPC methods instead of throwing.
     // v6: limitsReport awaits the gateway's GET /limits and overlays its

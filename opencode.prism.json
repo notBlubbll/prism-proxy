@@ -1234,90 +1234,9 @@
                         ]
                     }
                 },
-                "gpt-6.1-terra": {
-                    "name": "GPT 6.1 Terra",
-                    "package": "@opencode/ai/providers/openai-compatible/responses",
-                    "capabilities": {
-                        "tools": true,
-                        "input": [
-                            "text"
-                        ],
-                        "output": [
-                            "text"
-                        ],
-                        "reasoning": {
-                            "supported": true,
-                            "effort": [
-                                "none",
-                                "low",
-                                "medium",
-                                "high",
-                                "xhigh"
-                            ]
-                        }
-                    },
-                    "variants": [
-                        {
-                            "id": "none",
-                            "settings": {
-                                "reasoningEffort": "none"
-                            }
-                        },
-                        {
-                            "id": "low",
-                            "settings": {
-                                "reasoningEffort": "low"
-                            }
-                        },
-                        {
-                            "id": "medium",
-                            "settings": {
-                                "reasoningEffort": "medium"
-                            }
-                        },
-                        {
-                            "id": "high",
-                            "settings": {
-                                "reasoningEffort": "high"
-                            }
-                        },
-                        {
-                            "id": "xhigh",
-                            "settings": {
-                                "reasoningEffort": "xhigh"
-                            }
-                        }
-                    ]
-                },
-                "gpt-6-luna": {
-                    "name": "GPT 6 Luna",
-                    "package": "@opencode/ai/providers/openai-compatible/responses",
-                    "capabilities": {
-                        "tools": true,
-                        "input": [
-                            "text"
-                        ],
-                        "output": [
-                            "text"
-                        ]
-                    }
-                },
                 "muse-ember-1.1": {
                     "name": "Muse Ember 1.1",
                     "package": "@opencode/ai/providers/openai-compatible",
-                    "capabilities": {
-                        "tools": true,
-                        "input": [
-                            "text"
-                        ],
-                        "output": [
-                            "text"
-                        ]
-                    }
-                },
-                "gpt-6-sol": {
-                    "name": "GPT 6 Sol",
-                    "package": "@opencode/ai/providers/openai-compatible/responses",
                     "capabilities": {
                         "tools": true,
                         "input": [
@@ -1349,25 +1268,6 @@
                 },
                 "blind/and/sometimes/slow/claude-opus-5-5": {
                     "name": "Claude Opus 5.5 (blind, slow)",
-                    "package": "@opencode/ai/providers/openai-compatible",
-                    "capabilities": {
-                        "tools": true,
-                        "input": [
-                            "text"
-                        ],
-                        "output": [
-                            "text"
-                        ],
-                        "reasoning": {
-                            "supported": true
-                        }
-                    },
-                    "compatibility": {
-                        "maxTokensField": "max_tokens"
-                    }
-                },
-                "blind/claude-opus-5-5": {
-                    "name": "Claude Opus 5.5 (blind)",
                     "package": "@opencode/ai/providers/openai-compatible",
                     "capabilities": {
                         "tools": true,
