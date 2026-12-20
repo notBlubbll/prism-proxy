@@ -406,6 +406,44 @@ test("Streamed usage is visible while tokens arrive and final usage replaces the
   assert.equal(final.output, 10, "the final usage replaces the live output estimate");
 });
 
+test("A client closing right after finish_reason still records the final usage", { timeout: 15000 }, async (t) => {
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+    res.write('data: {"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}\n\n');
+    setTimeout(() => {
+      res.end('data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}\n\ndata: [DONE]\n\n');
+    }, 150);
+  });
+  const controller = new AbortController();
+  const reply = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Kimi-K2.6", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    signal: controller.signal,
+  });
+  const reader = reply.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+    if (/"finish_reason"\s*:\s*"stop"/.test(text)) {
+      controller.abort();
+      break;
+    }
+  }
+  await new Promise(resolve => setTimeout(resolve, 400));
+  const usage = await (await fetch(`${base}/usage`)).json();
+  const final = usage.models.all["Kimi-K2.6"];
+  assert.ok(final, "the model stays listed after the client closes at finish_reason");
+  assert.equal(final.requests, 1, "the completed request is recorded once");
+  assert.equal(final.input, 20, "the trailing usage frame replaces the live estimate");
+  assert.equal(final.output, 10, "the trailing usage frame keeps the real output count");
+});
+
 test("A reset after a streamed event does not replay the request", { timeout: 10000 }, async (t) => {
   let attempts = 0;
   let upstreamSocket;

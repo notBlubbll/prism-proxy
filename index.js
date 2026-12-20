@@ -3601,7 +3601,19 @@ async function handle(req, res) {
   if (res.destroyed) return;
   const abort = new AbortController();
   const { signal } = abort;
-  res.once("close", () => { if (!res.writableEnded) abort.abort(); });
+  res.once("close", () => {
+    if (res.writableEnded) return;
+    // Clients can close the response as soon as they see finish_reason, before
+    // the upstream's trailing usage frame arrives. Once that marker has been
+    // forwarded, let upstream finish briefly so the final usage is recorded;
+    // a real mid-stream cancel still aborts immediately.
+    if (res.__prismSawFinish) {
+      const timer = setTimeout(() => { if (!res.writableEnded) abort.abort(); }, 3000);
+      timer.unref?.();
+      return;
+    }
+    abort.abort();
+  });
   let meta = readRequest(body);
   let model = meta.model;
   // Auto-router alias resolution: a client asking for `models.auto.id` (e.g.
@@ -4136,6 +4148,14 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       const dec = decoderFor(rawRes.headers["content-encoding"]);
       const upRes = dec ? rawRes.pipe(dec) : rawRes;
       if (dec) rawRes.on("error", (e) => dec.destroy(e));
+      // The client may close right after finish_reason, before the trailing
+      // usage frame arrives. Keep reading upstream (with the data listener
+      // below) so the final usage is captured, without writing to the gone res.
+      res.once("close", () => {
+        if (res.writableEnded || !res.__prismSawFinish) return;
+        try { upRes.unpipe(); } catch {}
+        try { upRes.resume(); } catch {}
+      });
       const eventStream = String(rawRes.headers["content-type"] || "").includes("event-stream");
       if (status === 200 && eventStream && model && !opts.isImage) {
         liveRecord = liveUsageStart(model, opts.liveSlot ?? 0, opts.livePrompt ?? 0, gw);
@@ -4153,6 +4173,9 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
         if (status === 200) {
           feedLive(text);
           tail = (tail + text).slice(-8192);
+          if (!res.__prismSawFinish && /"finish_reason"\s*:\s*"(?!null)|"stop_reason"\s*:\s*"(?!null)|"type"\s*:\s*"(?:response\.completed|response\.done|message_stop)"/.test(tail)) {
+            res.__prismSawFinish = true;
+          }
           // A frame counts as generation when it carries content or reasoning.
           if (/"(content|reasoning|reasoning_content|text)"\s*:\s*"[^"]/.test(text)) {
             const now = Date.now();
