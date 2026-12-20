@@ -3,7 +3,10 @@
 // panel.js and is loaded the first time the tab is drawn.
 const plugin = require("@opencode/plugin");
 
-const REFRESH_MS = 5000;
+// Poll quickly so streaming tokens show up while a reply is still arriving;
+// the limits RPC caches the gateway's /usage for 5s, so this does not add
+// upstream traffic every poll.
+const REFRESH_MS = 2000;
 const SERIES_BINS = 48;
 const WINDOWS = ["24u", "24h", "7d", "30d", "all"];
 const TIME_MODES = ["requests", "tokens", "cost"];

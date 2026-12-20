@@ -45,7 +45,7 @@ function fmtCost(value) {
   const n = num(value);
   if (n <= 0) return "$0";
   if (n < 0.01) return "<$0.01";
-  const cents = String(Math.round(n * 100));
+  const cents = String(Math.round(n * 100)).padStart(3, "0");
   const whole = cents.slice(0, -2).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   return `$${whole}.${cents.slice(-2)}`;
 }
@@ -112,30 +112,47 @@ const KNOWN_NAMES = {
   "gpt-4.1-nano": "GPT-4.1 Nano",
 };
 
+function titleWord(word) {
+  const s = String(word || "").toLowerCase();
+  if (s === "flashx") return "FlashX";
+  if (/^a\d+b$/.test(s)) return s.toUpperCase();
+  return s ? cap(s) : "";
+}
+
 const PATTERNS = [
-  [/^claude-(opus|sonnet|haiku)-(\d)-(\d)$/i, (m) => `Claude ${cap(m[1])} ${m[2]}.${m[3]}`],
+  [/^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i, (m) => `Claude ${titleWord(m[1])} ${m[2]}${m[3] ? `.${m[3]}` : ""}`],
   [/^gpt-oss-(\d+)b$/i, (m) => `GPT OSS ${m[1]}B`],
-  [/^gpt-image-(\d)$/i, (m) => `GPT Image ${m[1]}`],
-  [/^gpt-(\d+(?:\.\d+)?)(?:-([a-z]+))?$/i, (m) => `GPT-${m[1]}${m[2] ? ` ${cap(m[2])}` : ""}`],
-  [/^glm-(\d+(?:\.\d+)?)(?:-([a-z]+))?$/i, (m) => `GLM ${m[1]}${m[2] ? ` ${cap(m[2])}` : ""}`],
-  [/^gemini-(\d+(?:\.\d+)?)-([a-z]+)$/i, (m) => `Gemini ${m[1]} ${cap(m[2])}`],
-  [/^kimi-(k[\d.]+)(?:-([a-z]+))?$/i, (m) => `Kimi ${m[1].toUpperCase()}${m[2] ? ` ${cap(m[2])}` : ""}`],
-  [/^deepseek-(v\d+(?:\.\d+)?)-([a-z]+)$/i, (m) => `DeepSeek ${m[1].toUpperCase()} ${cap(m[2])}`],
-  [/^qwen(\d+(?:\.\d+)?)-(\d+)b$/i, (m) => `Qwen ${m[1]} ${m[2]}B`],
+  [/^gpt-image-(\d+)$/i, (m) => `GPT Image ${m[1]}`],
+  [/^gpt-(\d+(?:\.\d+)?)(?:-([a-z0-9]+))?$/i, (m) => `GPT-${m[1]}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+  [/^glm-(\d+(?:\.\d+)?)(?:-([a-z0-9]+))?$/i, (m) => `GLM-${m[1]}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+  [/^gemini-(\d+(?:\.\d+)?)-([a-z]+)$/i, (m) => `Gemini ${m[1]} ${titleWord(m[2])}`],
+  [/^kimi-(k[\d.]+)(?:-([a-z0-9]+))?$/i, (m) => `Kimi ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+  [/^deepseek-(v[\d.]+)(?:-([a-z]+))?(?:-(\d+))?$/i, (m) => `DeepSeek ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}${m[3] ? ` ${m[3]}` : ""}`],
+  [/^qwen(\d+(?:\.\d+)?)-(.+)$/i, (m) => `Qwen ${m[1]} ${m[2].split("-").map((part) => (/^(?:\d+(?:\.\d+)?b|a\d+b)$/i.test(part) ? part.toUpperCase() : titleWord(part))).join(" ")}`],
+  [/^minimax-(m[\d.]+)(?:-([a-z0-9]+))?$/i, (m) => `MiniMax ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+  [/^muse-([a-z]+)-([\d.]+)$/i, (m) => `Muse ${titleWord(m[1])} ${m[2]}`],
+  [/^grok-([\d.]+)$/i, (m) => `Grok ${m[1]}`],
 ];
 
-// A known model by name, otherwise by pattern on its last path segment
-// ("z/glm-5.4" is "GLM 5.4"); anything else keeps its full id.
+// A known model by name, otherwise by pattern on its last path segment. Any
+// routing prefix is kept ("z/glm-5.4" is "z/GLM-5.4", "blind/claude-opus-5-5"
+// is "blind/Claude Opus 5.5") so aliases stay distinguishable in rows and
+// tiles; an unrecognised name keeps its whole id.
 function displayName(id) {
   const raw = String(id || "");
   if (!raw) return "";
-  const short = raw.slice(raw.lastIndexOf("/") + 1);
-  if (KNOWN_NAMES[short]) return KNOWN_NAMES[short];
-  for (const [re, render] of PATTERNS) {
-    const m = short.match(re);
-    if (m) return render(m);
+  const slash = raw.lastIndexOf("/");
+  const prefix = slash >= 0 ? raw.slice(0, slash + 1) : "";
+  const short = slash >= 0 ? raw.slice(slash + 1) : raw;
+  let base = short;
+  if (KNOWN_NAMES[short]) base = KNOWN_NAMES[short];
+  else {
+    for (const [re, render] of PATTERNS) {
+      const m = short.match(re);
+      if (m) { base = render(m); break; }
+    }
   }
-  return raw;
+  return prefix ? `${prefix}${base}` : base;
 }
 
 // Colour families: claude, gpt, glm, gemini, kimi, deepseek, qwen, router, other

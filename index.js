@@ -392,9 +392,15 @@ function saveUsageSoon(gw) {
   try { timer.unref?.(); } catch {}
 }
 
-function appendUsageRecord(rec, gw) {
+function appendUsageRecord(rec, gw, replaceRec = null) {
   const { store, logFile } = usageStoreFor(gw);
-  store.records.push(rec);
+  if (replaceRec) {
+    const liveIndex = store.records.indexOf(replaceRec);
+    if (liveIndex >= 0) store.records.splice(liveIndex, 1, rec);
+    else store.records.push(rec);
+  } else {
+    store.records.push(rec);
+  }
   try {
     try {
       if (fs.statSync(logFile).size > USAGE_LOG_MAX_BYTES) fs.truncateSync(logFile, 0);
@@ -411,15 +417,85 @@ function appendUsageRecord(rec, gw) {
   saveUsageSoon(gw);
 }
 
+// A provisional record shown in the usage endpoints while a response streams.
+// It is replaced in place by the final record (or dropped if the attempt fails),
+// so reports can count tokens as they arrive without double counting at the end.
+function liveUsageStart(model, slot, promptEstimate, gw) {
+  const { store } = usageStoreFor(gw);
+  const rec = {
+    t: Date.now(),
+    m: model,
+    k: slot,
+    i: Math.max(0, Math.round(promptEstimate || 0)),
+    o: 0,
+    r: 0,
+    c: 0,
+    ms: 0,
+    ttft: 0,
+    sr: 0,
+    live: true,
+  };
+  store.records.push(rec);
+  return rec;
+}
+
+function liveUsageDrop(rec, gw) {
+  if (!rec) return;
+  const { store } = usageStoreFor(gw);
+  const index = store.records.indexOf(rec);
+  if (index >= 0) store.records.splice(index, 1);
+}
+
+function liveUsageSet(rec, textChars, reasoningChars, ttft, ms) {
+  if (!rec) return;
+  rec.o = Math.max(0, Math.ceil(((textChars || 0) + (reasoningChars || 0)) / 4));
+  rec.r = Math.max(0, Math.ceil((reasoningChars || 0) / 4));
+  if ((reasoningChars || 0) > 0) rec.sr = 1;
+  if (ttft > 0) rec.ttft = ttft;
+  if (ms > 0) rec.ms = ms;
+}
+
+// The text carried by one SSE event, for the live usage estimate. Handles the
+// OpenAI chat, Anthropic Messages and Responses stream shapes.
+function streamDeltaOf(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const choice = Array.isArray(obj.choices) ? obj.choices[0] : null;
+  if (choice && choice.delta && typeof choice.delta === "object") {
+    const d = choice.delta;
+    const text = typeof d.content === "string" ? d.content : "";
+    const reasoning = typeof d.reasoning_content === "string" ? d.reasoning_content : typeof d.reasoning === "string" ? d.reasoning : "";
+    return text || reasoning ? { text, reasoning } : null;
+  }
+  if (typeof obj.delta === "string") {
+    return /reasoning|thinking/i.test(String(obj.type || "")) ? { text: "", reasoning: obj.delta } : { text: obj.delta, reasoning: "" };
+  }
+  if (obj.delta && typeof obj.delta === "object") {
+    const text = typeof obj.delta.text === "string" ? obj.delta.text : "";
+    const reasoning = typeof obj.delta.thinking === "string" ? obj.delta.thinking : "";
+    if (text || reasoning) return { text, reasoning };
+  }
+  return null;
+}
+
 // Stored per request:
 //   ttft - request sent -> first frame carrying model text (time to first token)
 //   gm   - first -> last text frame (the generation window). Zero when there were
 //          fewer than two text frames, which leaves the request out of tok/s.
 //   ms   - total wall time, kept for latency only.
 function recordUsage(model, result, ms, slot = 0, imageRequest = false, gw = null) {
-  if (!model || !result || result.status !== 200) return;
+  const liveRec = result && result.liveRecord;
+  if (!model || !result || result.status !== 200) {
+    if (liveRec) liveUsageDrop(liveRec, gw);
+    return;
+  }
   const u = result.usage ?? parseUsageFromText(result.tail);
-  if (!u && !imageRequest) return;
+  if (!u && !imageRequest) {
+    if (liveRec) {
+      liveUsageDrop(liveRec, gw);
+      refreshPlanLimitsAfterUsage(gw);
+    }
+    return;
+  }
   const t = result.timing || {};
   const ttft = t.firstTokenAt && t.sentAt ? Math.max(0, t.firstTokenAt - t.sentAt) : 0;
   const gm = t.firstTokenAt && t.lastTokenAt && t.tokenFrames >= 2
@@ -438,7 +514,7 @@ function recordUsage(model, result, ms, slot = 0, imageRequest = false, gw = nul
     ttft,
     sr: t.sawReasoning ? 1 : 0,
     ms: Math.max(0, Math.round(ms)),
-  }, gw);
+  }, gw, liveRec);
   refreshPlanLimitsAfterUsage(gw);
   return u && u.prompt + u.completion;
 }
@@ -537,9 +613,10 @@ function windowStats(model, since, slot, gw) {
     acc.reasoning += r.r || 0;
     acc.cached += r.c || 0;
     acc.cost += recordCost(r);
-    if (r.seed) {
-      // Imported aggregate: real token counts, no timing to average.
-      acc.seeded++;
+    if (r.seed || r.live) {
+      // Imported aggregate or an in-flight stream: real token counts, no
+      // timing to average yet.
+      if (r.seed) acc.seeded++;
       continue;
     }
     realReq++;
@@ -928,16 +1005,21 @@ async function getUpstreamPlanLimits(gw) {
 }
 
 // A completed request just changed the gateway's usage. Drop the cached limit
-// report so the next read (the tab polls every 5s) fetches fresh figures; no
-// background upstream call is made here.
+// report so the next read (the tab polls every 5s) fetches fresh figures. When
+// the tab has asked for limits recently, also check the gateway's /usage right
+// away and sync the cache, correcting any live estimate that guessed wrong.
 function refreshPlanLimitsAfterUsage(gw = null) {
   const target = normalizeGatewayArg(gw);
   if (!target) return;
-  target.__planLimitsCache = null;
+  if (target.__planLimitsCache) target.__planLimitsCache.at = 0;
+  else target.__planLimitsCache = null;
+  if (!target.__limitsWatched || target.__planLimitsPending) return;
+  getUpstreamPlanLimits(target).catch(() => {});
 }
 
 async function limitsReport(gw = null) {
   const target = normalizeGatewayArg(gw);
+  target.__limitsWatched = true;
   pruneUsage(target);
   const { store } = usageStoreFor(target);
   const now = Date.now();
@@ -950,8 +1032,11 @@ async function limitsReport(gw = null) {
     for (const w of Object.values(windows)) w.start = Math.max(w.start, PLAN_START);
   }
   const out = { updated: now, plan: PLAN_LIMITS, planStart: PLAN_START || null, windows: {} };
+  const liveRecords = store.records.filter((r) => r.live);
+  const liveUsed = {};
   for (const [name, w] of Object.entries(windows)) {
     const used = sumPlanWindow(store.records, w.start, w.end);
+    liveUsed[name] = liveRecords.length ? sumPlanWindow(liveRecords, w.start, w.end) : {};
     const caps = { ...(PLAN_LIMITS[name] || {}) };
     const percent = {};
     for (const [field, cap] of Object.entries(caps)) {
@@ -974,7 +1059,12 @@ async function limitsReport(gw = null) {
       const w = out.windows[lim.window];
       if (!w) continue;
       if (lim.amount > 0) w.caps[lim.metric] = +lim.amount.toFixed(6);
-      if (lim.used != null) w.used[lim.metric] = +lim.used.toFixed(6);
+      if (lim.used != null) {
+        // The gateway's figure is for completed traffic; add the in-flight
+        // stream's estimate so the tab ticks up while tokens are arriving.
+        const live = liveUsed[lim.window]?.[lim.metric] || 0;
+        w.used[lim.metric] = +(lim.used + live).toFixed(6);
+      }
       const cap = w.caps[lim.metric];
       if (cap > 0) w.percent[lim.metric] = +(((w.used[lim.metric] || 0) / cap) * 100).toFixed(2);
       if (lim.resetInSec != null) w.resetInSec = Math.max(0, Math.round(lim.resetInSec));
@@ -3732,6 +3822,8 @@ async function handle(req, res) {
         retry429: !!model && (textRequest || isImage),
         gateway: gw,
         autoFailover: autoRouted,
+        liveSlot: keySlot,
+        livePrompt: estimateTokens(body, 0),
       });
       if (signal.aborted) return;
       if (result.gatewayError) {
@@ -3965,9 +4057,42 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
     let sawReasoning = false;
     const sentAt = Date.now();
     let tail = "";
-    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
-
     const gw = opts.gateway || primaryGateway();
+    let liveRecord = null;
+    let liveTextChars = 0;
+    let liveReasonChars = 0;
+    let livePending = "";
+    // Parse streamed SSE deltas as they arrive and tick the provisional usage
+    // record up, so the usage endpoints show tokens during the reply.
+    const feedLive = (text) => {
+      if (!liveRecord) return;
+      livePending += text;
+      let nl;
+      while ((nl = livePending.indexOf("\n")) >= 0) {
+        const line = livePending.slice(0, nl).trim();
+        livePending = livePending.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        let event;
+        try { event = JSON.parse(payload); } catch { continue; }
+        const delta = streamDeltaOf(event);
+        if (!delta) continue;
+        if (delta.text) liveTextChars += delta.text.length;
+        if (delta.reasoning) liveReasonChars += delta.reasoning.length;
+        liveUsageSet(liveRecord, liveTextChars, liveReasonChars, firstTokenAt ? Math.max(0, firstTokenAt - sentAt) : 0, Date.now() - sentAt);
+      }
+    };
+    const finish = (v) => {
+      if (!settled) {
+        settled = true;
+        if (liveRecord) {
+          if (v && v.done && v.status === 200) v.liveRecord = liveRecord;
+          else liveUsageDrop(liveRecord, gw);
+        }
+        resolve(v);
+      }
+    };
     const failTransport = (err) => {
       if (settled) return;
       if (opts.signal?.aborted || res.destroyed) return finish({ done: true });
@@ -4015,6 +4140,9 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
       const upRes = dec ? rawRes.pipe(dec) : rawRes;
       if (dec) rawRes.on("error", (e) => dec.destroy(e));
       const eventStream = String(rawRes.headers["content-type"] || "").includes("event-stream");
+      if (status === 200 && eventStream && model && !opts.isImage) {
+        liveRecord = liveUsageStart(model, opts.liveSlot ?? 0, opts.livePrompt ?? 0, gw);
+      }
       // Responses streams: alias reasoning-summary events to the names OpenCode's
       // client renders as thinking. Identical payloads, only the event type moves.
       const aliasReasoning = status === 200 && eventStream && /\/responses(?:\?|$)/.test(url.pathname);
@@ -4026,6 +4154,7 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
         if (!firstByteAt) firstByteAt = Date.now();
         const text = textDecoder.write(c);
         if (status === 200) {
+          feedLive(text);
           tail = (tail + text).slice(-8192);
           // A frame counts as generation when it carries content or reasoning.
           if (/"(content|reasoning|reasoning_content|text)"\s*:\s*"[^"]/.test(text)) {

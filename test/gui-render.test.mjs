@@ -148,7 +148,7 @@ test("the first draw shows a loading card and asks the proxy for data", async ()
 test("a loaded page shows every section with real numbers and valid widgets", async () => {
   const app = await loaded();
   const text = texts(app.tree);
-  for (const expected of ["Tokens by model", "Over time", "Models", "Limits", "11k tokens", "Cache hit 97.20%", "GLM 5.4", "GPT-6 Sol", "peak 500", "5 hours", "Requests / min", "38%"]) {
+  for (const expected of ["Tokens by model", "Over time", "Models", "Limits", "11k tokens", "Cache hit 97.20%", "z/GLM-5.4", "GPT-6 Sol", "peak 500", "5 hours", "Requests / min", "38%"]) {
     assert.ok(text.includes(expected), `the page shows "${expected}"`);
   }
   validate(app.tree, "loaded page");
@@ -201,12 +201,12 @@ test("the window buttons switch the time range and refetch the chart", async () 
 
 test("a model row expands into its details and can switch the session's model", async () => {
   const app = await loaded();
-  const row = find(app.tree, (n) => n.props.role === "button" && n.props.label === "GLM 5.4");
-  assert.ok(row, "GLM 5.4 has a row");
+  const row = find(app.tree, (n) => n.props.role === "button" && n.props.label === "z/GLM-5.4");
+  assert.ok(row, "z/GLM-5.4 has a row");
   row.props.onPress();
   const open = app.render();
-  assert.ok(texts(open).includes("Switch this session to GLM 5.4"), "the expanded row offers the switch");
-  const button = find(open, (n) => n.props.role === "button" && n.props.label === "Switch this session to GLM 5.4");
+  assert.ok(texts(open).includes("Switch this session to z/GLM-5.4"), "the expanded row offers the switch");
+  const button = find(open, (n) => n.props.role === "button" && n.props.label === "Switch this session to z/GLM-5.4");
   assert.ok(button, "the switch is a button");
   button.props.onPress();
   assert.deepEqual(app.captured.setModel, [["prism", "z/glm-5.4"]]);
@@ -235,7 +235,7 @@ test("methods the proxy lacks are asked for once, not on every refresh", async (
   const count = (method) => app.calls.filter((c) => c.method === method).length;
   assert.equal(count("series"), 1);
   assert.equal(count("limits"), 1);
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(2000);
   await app.settle();
   assert.equal(count("series"), 1, "a missing method is not asked for again by the timer");
   assert.equal(count("limits"), 1);

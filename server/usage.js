@@ -136,6 +136,55 @@ function applyModelOverride(model, override) {
   if (override.limit) model.limit = { ...(model.limit || {}), ...override.limit };
 }
 
+function titleWord(word) {
+  const s = String(word || "").toLowerCase();
+  if (/^flashx$/.test(s)) return "FlashX";
+  if (/^a\d+b$/.test(s)) return s.toUpperCase();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
+}
+
+// Human-readable name for a model id, preserving a routing prefix such as
+// "z/" or "blind/" so aliases stay distinguishable in the picker.
+function prettyModelName(id) {
+  const raw = String(id || "");
+  if (!raw) return "";
+  const slash = raw.lastIndexOf("/");
+  const prefix = slash >= 0 ? raw.slice(0, slash + 1) : "";
+  const short = slash >= 0 ? raw.slice(slash + 1) : raw;
+  let base = short;
+  const patterns = [
+    [/^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i, (m) => `Claude ${titleWord(m[1])} ${m[2]}${m[3] ? `.${m[3]}` : ""}`],
+    [/^gpt-oss-(\d+)b$/i, (m) => `GPT OSS ${m[1]}B`],
+    [/^gpt-image-(\d+)$/i, (m) => `GPT Image ${m[1]}`],
+    [/^gpt-(\d+(?:\.\d+)?)(?:-([a-z0-9]+))?$/i, (m) => `GPT-${m[1]}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+    [/^glm-(\d+(?:\.\d+)?)(?:-([a-z0-9]+))?$/i, (m) => `GLM-${m[1]}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+    [/^gemini-(\d+(?:\.\d+)?)-([a-z]+)$/i, (m) => `Gemini ${m[1]} ${titleWord(m[2])}`],
+    [/^kimi-(k[\d.]+)(?:-([a-z0-9]+))?$/i, (m) => `Kimi ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+    [/^deepseek-(v[\d.]+)(?:-([a-z]+))?(?:-(\d+))?$/i, (m) => `DeepSeek ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}${m[3] ? ` ${m[3]}` : ""}`],
+    [/^qwen(\d+(?:\.\d+)?)-(.+)$/i, (m) => `Qwen ${m[1]} ${m[2].split("-").map((part) => (/^(?:\d+(?:\.\d+)?b|a\d+b)$/i.test(part) ? part.toUpperCase() : titleWord(part))).join(" ")}`],
+    [/^minimax-(m[\d.]+)(?:-([a-z0-9]+))?$/i, (m) => `MiniMax ${m[1].toUpperCase()}${m[2] ? ` ${titleWord(m[2])}` : ""}`],
+    [/^muse-([a-z]+)-([\d.]+)$/i, (m) => `Muse ${titleWord(m[1])} ${m[2]}`],
+    [/^grok-([\d.]+)$/i, (m) => `Grok ${m[1]}`],
+  ];
+  for (const [re, render] of patterns) {
+    const match = short.match(re);
+    if (match) { base = render(match); break; }
+  }
+  return prefix ? `${prefix}${base}` : base;
+}
+
+function modelDisplayName(modelID, metaName, templateName) {
+  const raw = String(modelID || "");
+  const slash = raw.lastIndexOf("/");
+  const prefix = slash >= 0 ? raw.slice(0, slash + 1) : "";
+  const short = slash >= 0 ? raw.slice(slash + 1) : raw;
+  const candidate = (typeof metaName === "string" && metaName.trim())
+    || (typeof templateName === "string" && templateName.trim())
+    || "";
+  const base = candidate && candidate !== raw && candidate !== short ? candidate : prettyModelName(short);
+  return prefix && !base.startsWith(prefix) ? `${prefix}${base}` : base;
+}
+
 function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
   const lookupPool = pkg === MESSAGES ? ["anthropic", "openai"] : ["openai", "anthropic"];
   let template = null;
@@ -167,7 +216,7 @@ function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
     id: modelID,
     modelID,
     providerID,
-    name: displayName || meta?.name || template?.name || modelID,
+    name: displayName || modelDisplayName(modelID, meta?.name, template?.name) || template?.name || modelID,
     package: pkg,
     capabilities,
     variants,
@@ -180,6 +229,7 @@ function buildModelInfo(providerID, modelID, pkg, editor, displayName, meta) {
   const fixed = PRISM_MODEL_OVERRIDES.get(modelID);
   if (fixed) {
     applyModelOverride(info, fixed);
+    if (fixed.name) info.name = modelDisplayName(modelID, fixed.name, null);
     if (displayName && fixed.name) info.name = displayName;
   }
   return info;
@@ -222,15 +272,6 @@ const rootChat = new Map([
   ...["gpt-6-sol", "gpt-6.1-terra", "gpt-6-luna", "muse-ember-1.1"].map(id => [id, RESPONSES]),
   ...["z/glm-5.2", "z/glm-5.3", "z/glm-5.3-flash", "z/glm-5.3-flashx", "z/glm-5.4"].map(id => [id, CHAT]),
   ["prism/auto-jb", MESSAGES],
-]);
-
-// Display names for catalog-only models whose upstream id is not a label.
-const CATALOG_NAMES = new Map([
-  ["z/glm-5.2", "GLM-5.2"],
-  ["z/glm-5.3", "GLM-5.3"],
-  ["z/glm-5.3-flash", "GLM-5.3 Flash"],
-  ["z/glm-5.3-flashx", "GLM-5.3 FlashX"],
-  ["z/glm-5.4", "GLM-5.4"],
 ]);
 
 // The gateway's catalog does not set capabilities.chat_completion on most
@@ -615,30 +656,40 @@ export default {
         });
       }
       for (const id of ids) {
-        const adapter = adapterFor(id, catalogMeta.get(id));
+        const entry = catalogMeta.get(id);
+        const adapter = adapterFor(id, entry);
         const adaptive = adapter === MESSAGES && isAdaptiveThinkingId(id);
         const kimiReasoning = KIMI_REASONING_MODELS.test(id);
         const deepseekReasoning = DEEPSEEK_REASONING_MODELS.test(id);
         const override = overrideFor(id);
+        const meta = catalogEntryInfo(entry);
+        const template = editor.provider.get(adapter === MESSAGES ? "anthropic" : "openai")?.models.get(id);
+        const name = modelDisplayName(id, meta.name, template?.name);
+        const displayNameFor = (candidate) => (candidate ? modelDisplayName(id, candidate, null) : name);
         if (editor.get("prism", id)) {
           // Keep user settings, including disabled entries, but repair the adaptive
-          // shape a bare-major Claude model needs to accept an effort field.
-          const pretty = CATALOG_NAMES.get(id);
-          if (pretty) editor.update("prism", id, (model) => {
-            // Only rename an auto-added entry (still named after its raw id);
+          // shape a bare-major Claude model needs to accept an effort field and
+          // restore routing prefixes on names an older version auto-generated.
+          const slash = id.lastIndexOf("/");
+          const prefix = slash >= 0 ? id.slice(0, slash + 1) : "";
+          const baseName = prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+          editor.update("prism", id, (model) => {
+            // Only rename an auto-added entry (raw id or the unprefixed name);
             // a name the user chose stays.
-            if (!model.name || model.name === id) model.name = pretty;
+            if (!model.name || model.name === id || model.name === baseName) model.name = name;
           });
           if (adaptive) editor.update("prism", id, applyAdaptiveThinking);
           if (kimiReasoning) editor.update("prism", id, applyKimiReasoning);
           if (deepseekReasoning) editor.update("prism", id, applyDeepseekReasoning);
-          if (override) editor.update("prism", id, (model) => applyModelOverride(model, override));
+          if (override) editor.update("prism", id, (model) => {
+            applyModelOverride(model, override);
+            if (override.name) model.name = displayNameFor(override.name);
+          });
           continue;
         }
-        const template = editor.provider.get(adapter === MESSAGES ? "anthropic" : "openai")?.models.get(id);
         editor.update("prism", id, model => {
           model.package = adapter;
-          model.name = CATALOG_NAMES.get(id) || template?.name || id;
+          model.name = name;
           if (template) {
             model.limit = structuredClone(template.limit);
             model.cost = structuredClone(template.cost);
@@ -648,7 +699,10 @@ export default {
           if (adaptive) applyAdaptiveThinking(model);
           if (kimiReasoning) applyKimiReasoning(model);
           if (deepseekReasoning) applyDeepseekReasoning(model);
-          if (override) applyModelOverride(model, override);
+          if (override) {
+            applyModelOverride(model, override);
+            if (override.name) model.name = displayNameFor(override.name);
+          }
         });
       }
     });

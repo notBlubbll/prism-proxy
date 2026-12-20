@@ -34,6 +34,8 @@ test("fmtPct2 keeps two decimals for hit rates", () => {
 test("fmtCost shows cents above a cent and a floor below it", () => {
   assert.equal(fmt.fmtCost(0), "$0");
   assert.equal(fmt.fmtCost(0.000049), "<$0.01");
+  assert.equal(fmt.fmtCost(0.05), "$0.05", "sub-dollar costs keep a leading zero");
+  assert.equal(fmt.fmtCost(0.91), "$0.91");
   assert.equal(fmt.fmtCost(1.864457), "$1.86");
   assert.equal(fmt.fmtCost(23.837314), "$23.84");
   assert.equal(fmt.fmtCost(910.196515), "$910.20");
@@ -79,15 +81,24 @@ test("displayName names known models and prettifies the rest by pattern", () => 
   assert.equal(fmt.displayName("gpt-6.1-terra"), "GPT-6.1 Terra");
   assert.equal(fmt.displayName("gpt-6-sol"), "GPT-6 Sol");
   assert.equal(fmt.displayName("gpt-image-2"), "GPT Image 2");
-  assert.equal(fmt.displayName("z/glm-5.4"), "GLM 5.4");
+  assert.equal(fmt.displayName("z/glm-5.4"), "z/GLM-5.4", "routing prefixes stay visible");
+  assert.equal(fmt.displayName("glm-5.4"), "GLM-5.4");
   assert.equal(fmt.displayName("gemini-4-helium"), "Gemini 4 Helium");
   assert.equal(fmt.displayName("Kimi-K2.7-Code"), "Kimi K2.7 Code");
+  assert.equal(fmt.displayName("kimi-k3.1-pro"), "Kimi K3.1 Pro");
   assert.equal(fmt.displayName("deepseek-v4-pro"), "DeepSeek V4 Pro");
+  assert.equal(fmt.displayName("deepseek-v4.1-flash-1214"), "DeepSeek V4.1 Flash 1214");
   assert.equal(fmt.displayName("qwen3.8-27b"), "Qwen 3.8 27B");
+  assert.equal(fmt.displayName("qwen3.8-flash"), "Qwen 3.8 Flash");
+  assert.equal(fmt.displayName("qwen4-35b-a3b"), "Qwen 4 35B A3B");
+  assert.equal(fmt.displayName("qwen4-max"), "Qwen 4 Max");
+  assert.equal(fmt.displayName("MiniMax-M2.1"), "MiniMax M2.1");
+  assert.equal(fmt.displayName("MiniMax-M3.1-Flash"), "MiniMax M3.1 Flash");
   assert.equal(fmt.displayName("gpt-oss-120b"), "GPT OSS 120B");
-  assert.equal(fmt.displayName("blind/claude-opus-5-5"), "Claude Opus 5.5", "an alias keeps only its model part");
-  assert.equal(fmt.displayName("scary/use/for/rp/only/gpt-6.1-sol"), "GPT-6.1 Sol");
-  assert.equal(fmt.displayName("muse-ember-1.1"), "muse-ember-1.1", "unknown models keep their id");
+  assert.equal(fmt.displayName("gpt-oss-20b"), "GPT OSS 20B");
+  assert.equal(fmt.displayName("blind/claude-opus-5-5"), "blind/Claude Opus 5.5", "the blind/ prefix stays visible");
+  assert.equal(fmt.displayName("scary/use/for/rp/only/gpt-6.1-sol"), "scary/use/for/rp/only/GPT-6.1 Sol");
+  assert.equal(fmt.displayName("muse-ember-1.1"), "Muse Ember 1.1");
   assert.equal(fmt.displayName("prism/auto"), "prism/auto");
   assert.equal(fmt.displayName(undefined), "");
 });

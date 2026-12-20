@@ -48,7 +48,7 @@ test("rows are sorted by tokens, counted as input plus output", () => {
   assert.deepEqual(view.rows.map((r) => r.id), ["z/glm-5.4", "gpt-6-sol", "qwen3.8-27b", "muse-ember-1.1"]);
   assert.equal(view.rows[0].tokens, 6600);
   assert.equal(view.rows[0].uncached, 2000, "uncached is the prompt minus what the cache served");
-  assert.equal(view.rows[0].name, "GLM 5.4");
+  assert.equal(view.rows[0].name, "z/GLM-5.4");
   assert.equal(view.rows[0].family, "glm");
   assert.ok(Math.abs(view.rows.reduce((n, r) => n + r.share, 0) - 1) < 1e-9, "shares add up to one");
   assert.equal(view.rows[1].share > view.rows[2].share, true);

@@ -370,6 +370,42 @@ for (const [label, env, buffered] of [["off by default", {}, false], ["switched 
   });
 }
 
+test("Streamed usage is visible while tokens arrive and final usage replaces the estimate", { timeout: 15000 }, async (t) => {
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"hello world"}}]}\n\n');
+    setTimeout(() => {
+      res.end('data: {"choices":[{"delta":{"content":" again"},"finish_reason":"stop"}]}\n\n' +
+        'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}\n\ndata: [DONE]\n\n');
+    }, 400);
+  });
+  const reply = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "Kimi-K2.6", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(reply.status, 200);
+  const reader = reply.body.getReader();
+  await reader.read();
+
+  const mid = await (await fetch(`${base}/usage`)).json();
+  const live = mid.models.all["Kimi-K2.6"];
+  assert.ok(live, "the streaming request is already listed by model");
+  assert.equal(live.requests, 1);
+  assert.ok(live.output > 0, "tokens are counted while the response is still streaming");
+
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+  }
+  const after = await (await fetch(`${base}/usage`)).json();
+  const final = after.models.all["Kimi-K2.6"];
+  assert.equal(final.requests, 1, "the provisional record is replaced, not duplicated");
+  assert.equal(final.input, 20, "the final usage replaces the live prompt estimate");
+  assert.equal(final.output, 10, "the final usage replaces the live output estimate");
+});
+
 test("A reset after a streamed event does not replay the request", { timeout: 10000 }, async (t) => {
   let attempts = 0;
   let upstreamSocket;

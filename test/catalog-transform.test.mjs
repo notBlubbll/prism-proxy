@@ -12,6 +12,15 @@ test("Model overrides assign image support and accepted reasoning levels", async
     { id: "gpt-3.5-turbo" },
     { id: "gpt-oss-120b", metadata: { attachment: false, modalities: { input: ["text"], output: ["text"] }, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] } },
     { id: "gpt-6-astra" },
+    { id: "glm-5.4" },
+    { id: "blind/claude-opus-5-5", metadata: { name: "Claude Opus 5.5" } },
+    { id: "MiniMax-M2.1" },
+    { id: "MiniMax-M3.1-Flash" },
+    { id: "deepseek-v4.1-flash-1214" },
+    { id: "qwen3.8-flash" },
+    { id: "qwen4-35b-a3b" },
+    { id: "kimi-k3.1-pro" },
+    { id: "gpt-oss-20b" },
   ];
   t.mock.method(globalThis, "fetch", async () => Response.json({ data: catalog }));
   const storage = new Map();
@@ -56,6 +65,17 @@ test("Model overrides assign image support and accepted reasoning levels", async
   assert.ok(!models["gpt-oss-120b"].capabilities.input.includes("image"));
   assert.deepEqual(models["gpt-oss-120b"].variants.map(v => v.id), ["low", "medium", "high"]);
   assert.deepEqual(models["gpt-6-astra"].variants.map(v => v.id), ["low", "medium", "high", "xhigh", "max"]);
+
+  assert.equal(models["z/glm-5.4"].name, "z/GLM-5.4", "the z/ prefix stays on alias names");
+  assert.equal(models["glm-5.4"].name, "GLM-5.4");
+  assert.equal(models["blind/claude-opus-5-5"].name, "blind/Claude Opus 5.5", "the blind/ prefix stays on alias names");
+  assert.equal(models["MiniMax-M2.1"].name, "MiniMax M2.1");
+  assert.equal(models["MiniMax-M3.1-Flash"].name, "MiniMax M3.1 Flash");
+  assert.equal(models["deepseek-v4.1-flash-1214"].name, "DeepSeek V4.1 Flash 1214");
+  assert.equal(models["qwen3.8-flash"].name, "Qwen 3.8 Flash");
+  assert.equal(models["qwen4-35b-a3b"].name, "Qwen 4 35B A3B");
+  assert.equal(models["kimi-k3.1-pro"].name, "Kimi K3.1 Pro");
+  assert.equal(models["gpt-oss-20b"].name, "GPT OSS 20B");
 
   const opus = models["claude-opus-4-5"];
   assert.deepEqual(opus.settings.thinking, { type: "enabled", budgetTokens: 16000 });
