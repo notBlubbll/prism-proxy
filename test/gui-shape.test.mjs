@@ -73,6 +73,29 @@ test("the hero shows the busiest plan quota when limits are available", () => {
   assert.equal(view.hero.cachePct, 60);
 });
 
+test("an unused plan window is still listed with zero usage", () => {
+  const fresh = {
+    windows: {
+      fiveHour: { resetInSec: 8000, used: { cost: 0 }, caps: { cost: 80 }, percent: { cost: 0 } },
+      week: { resetInSec: 50000, used: { cost: 0 }, caps: { cost: 600 }, percent: { cost: 0 } },
+    },
+  };
+  const view = buildView({ ...base, limits: fresh, status: null });
+  assert.deepEqual(view.planRows.map((r) => [r.id, r.field, r.pct, r.valueText, r.capText]), [
+    ["fiveHour", "cost", 0, "$0", "$80.00"],
+    ["week", "cost", 0, "$0", "$600.00"],
+  ]);
+});
+
+test("a fresh five-hour window with no cost cap falls back to another capped field", () => {
+  const view = buildView({
+    ...base,
+    limits: { windows: { fiveHour: { resetInSec: 10, used: { input: 0 }, caps: { input: 100000000 }, percent: { input: 0 } } } },
+    status: null,
+  });
+  assert.deepEqual(view.planRows.map((r) => [r.id, r.field, r.valueText]), [["fiveHour", "input", "0"]]);
+});
+
 test("without plan limits the hero has no percentage and still shows tokens", () => {
   const view = buildView({ ...base, limits: null });
   assert.equal(view.hero.pct, null);

@@ -48,6 +48,13 @@ function planRows(limits) {
     for (const [name, value] of Object.entries(percent)) {
       if (num(value) > pct) { pct = num(value); field = name; }
     }
+    if (!field) {
+      // Nothing used yet: still list the window, led by its main quota (cost
+      // for 5h/week, requests for the minute) or the first capped field.
+      const caps = (w && w.caps) || {};
+      const preferred = id === "minute" ? "requests" : "cost";
+      field = num(caps[preferred]) > 0 ? preferred : Object.keys(caps).find((name) => num(caps[name]) > 0) || null;
+    }
     if (!field) continue;
     const used = num(w.used && w.used[field]);
     const cap = num(w.caps && w.caps[field]);
