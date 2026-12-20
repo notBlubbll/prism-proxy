@@ -525,6 +525,10 @@ export default {
             const id = model?.id || model?.modelID || k;
             const override = PRISM_MODEL_OVERRIDES.get(id);
             if (override) applyModelOverride(model, override);
+            // Configured prism aliases carry names like "GLM-5.2"; restore any
+            // routing prefix such as z/ so configured and synced aliases agree.
+            const name = modelDisplayName(id, override?.name || model.name, null);
+            if (name) model.name = name;
             merged.set(k, model);
           });
           editor.models.set("prism", [...merged.values()]);

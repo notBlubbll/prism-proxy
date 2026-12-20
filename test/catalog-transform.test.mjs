@@ -144,6 +144,42 @@ test("Existing bare-major Claude models are repaired to adaptive thinking with x
   assert.deepEqual(sonnet.variants.map(variant => variant.id), ["low", "medium", "high", "xhigh", "max"]);
 });
 
+test("Configured primary prism aliases keep their routing prefixes in display names", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ data: [] }));
+  const storage = new Map();
+  let providerTransform;
+  const implementations = {};
+  const ctx = {
+    provider: { transform: async callback => { providerTransform = callback; } },
+    model: { transform: async () => {}, reload: async () => {} },
+    rpc: { register: async (definition, implementation) => { implementations[definition.id] = implementation; } },
+    command: { transform: async callback => callback({ add: () => {} }) },
+    storage: {
+      get: async key => structuredClone(storage.get(key)),
+      set: async (key, value) => storage.set(key, structuredClone(value)),
+    },
+    session: { hook: async () => {} },
+  };
+  const dispose = await plugin.setup(ctx);
+  t.after(dispose);
+
+  const models = new Map([
+    ["z/glm-5.4", { id: "z/glm-5.4", modelID: "z/glm-5.4", name: "GLM-5.4", capabilities: { input: ["text", "image"] } }],
+    ["z/glm-5.2", { id: "z/glm-5.2", modelID: "z/glm-5.2", name: "GLM-5.2", capabilities: { input: ["text"] } }],
+    ["blind/claude-opus-5-5", { id: "blind/claude-opus-5-5", modelID: "blind/claude-opus-5-5", name: "Claude Opus 5.5", capabilities: { input: ["text"] } }],
+  ]);
+  let saved;
+  providerTransform({
+    get: id => (id === "prism" ? { models } : undefined),
+    models: { set: (id, list) => { saved = { id, list }; } },
+  });
+  assert.equal(saved.id, "prism");
+  const byId = new Map(saved.list.map(m => [m.id, m]));
+  assert.equal(byId.get("z/glm-5.4").name, "z/GLM-5.4");
+  assert.equal(byId.get("z/glm-5.2").name, "z/GLM-5.2");
+  assert.equal(byId.get("blind/claude-opus-5-5").name, "blind/Claude Opus 5.5");
+});
+
 test("Every chat model the gateway lists reaches the picker and the unused-models catalog", async t => {
   const catalog = [
     { id: "blind/claude-opus-5-5", metadata: { family: "claude-opus", provider: "anthropic", modalities: { input: ["text", "image"], output: ["text"] } } },
