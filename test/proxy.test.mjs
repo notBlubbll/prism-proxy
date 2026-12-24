@@ -935,3 +935,60 @@ test("GLM requests clamp unsupported thinking parameters instead of failing", as
   assert.equal(bodies[1].reasoning_effort, "max");
   assert.deepEqual(bodies[1].thinking, { type: "enabled" });
 });
+
+test("Compaction requests drop image parts before going upstream", { timeout: 15000 }, async (t) => {
+  const bodies = [];
+  const base = await startProxy(t, (req, res) => {
+    const chunks = [];
+    req.on("data", c => chunks.push(c));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}');
+    });
+  });
+  const prompt = "You MUST summarize the conversation above into a structured summary that will be given to another agent to resume the work.";
+  const image = { type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(2000) } };
+
+  // chat completions compaction request
+  let r = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "gpt-6-sol", stream: false, messages: [
+      { role: "user", content: [{ type: "text", text: "look" }, image] },
+      { role: "assistant", content: "saw" },
+      { role: "user", content: prompt },
+    ] }),
+  });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.equal(JSON.stringify(bodies[0]).includes("image_url"), false, "chat compaction body has no image parts");
+  assert.ok(bodies[0].messages[0].content.some(p => p.type === "text" && p.text.includes("image omitted during compaction")));
+
+  // Responses API compaction request: input_image becomes input_text
+  r = await fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "gpt-6-sol", stream: false, input: [
+      { role: "user", content: [{ type: "input_text", text: "look" }, { type: "input_image", image_url: "data:image/png;base64," + "B".repeat(2000) }] },
+      { role: "user", content: [{ type: "input_text", text: prompt }] },
+    ] }),
+  });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.equal(JSON.stringify(bodies[1]).includes("input_image"), false, "responses compaction body has no input_image parts");
+  assert.ok(bodies[1].input[0].content.some(p => p.type === "input_text" && p.text.includes("image omitted during compaction")));
+
+  // ordinary request keeps its images
+  r = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "gpt-6-sol", stream: false, messages: [
+      { role: "user", content: [{ type: "text", text: "look" }, image] },
+      { role: "user", content: "hi" },
+    ] }),
+  });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.ok(JSON.stringify(bodies[2]).includes("image_url"), "ordinary turn keeps its image");
+});

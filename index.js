@@ -2811,6 +2811,72 @@ function looksLikeCompaction(meta, gw = null) {
   return meta.chars >= COMPACTION_MIN_CHARS;
 }
 
+// OpenCode appends its compaction instruction as the last user message (the
+// retry after a malformed summary has its own wording). A summary only needs
+// the text: upstream token estimators count inline images as huge inputs, so
+// screenshots in a long session push the compaction request over the input
+// limit ("input is too large ... reduce messages, history, tools or
+// attachments"). Drop every image part from compaction requests.
+const COMPACTION_MARKERS = [
+  "You MUST summarize the conversation above into a structured summary",
+  "Update the existing checkpoint in the conversation above into one consolidated summary",
+  "The previous response did not fill in the required summary template",
+];
+const COMPACTION_IMAGE_NOTE = "[image omitted during compaction]";
+
+function isCompactionRequestJson(json) {
+  if (!json || typeof json !== "object") return false;
+  let last = null;
+  if (Array.isArray(json.messages) && json.messages.length > 0) last = json.messages[json.messages.length - 1];
+  else if (Array.isArray(json.input) && json.input.length > 0) last = json.input[json.input.length - 1];
+  if (!last) return false;
+  const text = typeof last === "string" ? last : JSON.stringify(last);
+  return COMPACTION_MARKERS.some((m) => text.includes(m));
+}
+
+function compactionImageReplacement(part) {
+  return part && part.type === "input_image"
+    ? { type: "input_text", text: COMPACTION_IMAGE_NOTE }
+    : { type: "text", text: COMPACTION_IMAGE_NOTE };
+}
+
+function stripImageParts(node) {
+  let dropped = 0;
+  const walk = (value) => {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const v = value[i];
+        if (isImagePart(v)) { value[i] = compactionImageReplacement(v); dropped++; }
+        else if (v && typeof v === "object") walk(v);
+      }
+    } else if (value && typeof value === "object") {
+      for (const k of Object.keys(value)) {
+        const v = value[k];
+        if (isImagePart(v)) { value[k] = compactionImageReplacement(v); dropped++; }
+        else if (v && typeof v === "object") walk(v);
+      }
+    }
+  };
+  walk(node);
+  return dropped;
+}
+
+// Drops every image part from a compaction request body and returns the
+// rewritten buffer; any other body is returned untouched.
+function stripCompactionImages(body) {
+  let json;
+  try { json = JSON.parse(body.toString("utf8")); } catch { return body; }
+  if (!isCompactionRequestJson(json)) return body;
+  let dropped = 0;
+  for (const key of ["messages", "input", "system"]) {
+    if (json[key] && typeof json[key] === "object") dropped += stripImageParts(json[key]);
+  }
+  if (!dropped) return body;
+  const out = Buffer.from(JSON.stringify(json), "utf8");
+  log(`compaction: dropped ${dropped} image(s): ${body.length} -> ${out.length} bytes`);
+  return out;
+}
+
 function visionCacheGet(key) {
   const e = visionCache.get(key);
   if (!e) return null;
@@ -3687,6 +3753,13 @@ async function handle(req, res) {
   if (sessionAct) { sessionAct.active++; sessionAct.ancestors = policy.ancestors; sessionAct.background = policy.background; }
   try {
     if (req.headers.authorization) gw.authState.lastAuthHeader = req.headers.authorization;
+    if ((isChat || isResponses || isMessages) && isCompactionRequestJson(meta.json)) {
+      const stripped = stripCompactionImages(body);
+      if (stripped !== body) {
+        body = stripped;
+        meta = readRequest(body);
+      }
+    }
     if (isChat) body = trimOldImages(body);
     if (isMessages && model) body = normalizeClaudeThinking(body, model);
     if (isChat && model) body = normalizeGlmThinking(body, model);
