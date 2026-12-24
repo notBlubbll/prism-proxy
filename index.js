@@ -3336,6 +3336,96 @@ function aliasReasoningSse(text) {
 
 // Rewrites complete SSE blocks so an event name split across network chunks is
 // still caught.
+// Some gateways drop the final frame on a long turn (finish_reason, or [DONE]
+// without a finish_reason); OpenCode then fails the turn with "stream ended
+// without finish_reason". This event-level transform fills in the missing
+// framing (finish_reason before [DONE], or finish_reason + [DONE] at EOF) and
+// passes every real event through untouched.
+function sseFinishRepairer() {
+  let pending = "";
+  let sawFinish = false;
+  let sawDone = false;
+  let activity = false;
+  let sawError = false;
+  const syntheticFinish = 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n';
+  const doneFrame = "data: [DONE]\n\n";
+  const inspect = (raw) => {
+    let done = false, finish = false, hasActivity = false, hasError = false;
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const d = line.slice(5).trim();
+      if (!d) continue;
+      if (d === "[DONE]") { done = true; continue; }
+      try {
+        const j = JSON.parse(d);
+        if (j && j.error) hasError = true;
+        const c = Array.isArray(j?.choices) ? j.choices[0] : null;
+        if (c && c.finish_reason !== undefined && c.finish_reason !== null) finish = true;
+        const delta = c?.delta;
+        if (delta && typeof delta === "object" && (delta.content || delta.reasoning || delta.reasoning_content || (Array.isArray(delta.tool_calls) && delta.tool_calls.length) || delta.role)) hasActivity = true;
+      } catch {
+        if (/"finish_reason"\s*:\s*"(?!null)/.test(d)) finish = true;
+      }
+    }
+    return { done, finish, hasActivity, hasError };
+  };
+  const handleEvent = (raw) => {
+    const info = inspect(raw);
+    if (info.hasError) { sawError = true; return raw; }
+    if (info.hasActivity) activity = true;
+    if (info.done) {
+      let out = "";
+      if (!sawFinish && activity && !sawError) { out += syntheticFinish; sawFinish = true; }
+      sawDone = true;
+      return out + raw;
+    }
+    if (info.finish) sawFinish = true;
+    return raw;
+  };
+  return {
+    push(text) {
+      pending += text;
+      let out = "";
+      for (;;) {
+        const m = /\r?\n\r?\n/.exec(pending);
+        if (!m) break;
+        const end = m.index + m[0].length;
+        const raw = pending.slice(0, end);
+        pending = pending.slice(end);
+        out += handleEvent(raw);
+      }
+      return out;
+    },
+    end() {
+      let out = "";
+      if (pending) { out += handleEvent(pending); pending = ""; }
+      if (!sawError && activity) {
+        if (!sawFinish) { out += syntheticFinish; sawFinish = true; }
+        if (!sawDone) { out += doneFrame; sawDone = true; }
+      }
+      return out;
+    },
+  };
+}
+
+function createSseFinishRepair() {
+  const decoder = new StringDecoder("utf8");
+  const rep = sseFinishRepairer();
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      const out = rep.push(decoder.write(chunk));
+      if (out) this.push(out);
+      cb();
+    },
+    flush(cb) {
+      let out = rep.push(decoder.end());
+      out += rep.end();
+      if (out) this.push(out);
+      cb();
+    },
+  });
+}
+
 function reasoningAliasStream() {
   let rest = "";
   // A network chunk can end in the middle of a UTF-8 sequence. Decoding each
@@ -4405,10 +4495,15 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
           // chunks. Decisive: such a stream can never be a complete turn, even
           // if choices/content frames are also present.
           const errLine = allText.match(/^data:\s*(\{"error".*)$/m);
-          if (sawFinish && sawDone && !errLine) {
-            let out = Buffer.concat(bufChunks);
+          if (!errLine && (sawFinish || sawDone)) {
+            // A finished stream that merely lacks [DONE] or a finish_reason is
+            // completed here instead of being retried as interrupted.
+            const rep = sseFinishRepairer();
+            const repairedText = rep.push(allText) + rep.end();
+            let out = repairedText === allText ? Buffer.concat(bufChunks) : Buffer.from(repairedText, "utf8");
+            if (repairedText !== allText) log(`buffered stream for ${model || "-"}: filled in a missing finish_reason/[DONE] framing`);
             if (wantsToolRepair) {
-              const fixed = rewriteChatStreamToolText(allText);
+              const fixed = rewriteChatStreamToolText(repairedText);
               if (fixed) {
                 out = Buffer.from(fixed);
                 log(`repaired a text tool call (stream) for ${model || "-"}`);
@@ -4435,6 +4530,7 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
         finish({ done: true, status, bytes: respBytes, tail, usage: readUsage?.(), timing: timing2() });
       });
       if (buffering) return;
+      const finishRepair = status === 200 && isChat && eventStream ? createSseFinishRepair() : null;
       if (status === 200 && opts.retry5xx) {
         // The upstream can reset after its headers; commit the downstream response with the first body chunk.
         upRes.once("data", (first) => {
@@ -4451,7 +4547,11 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
             }
           }
           res.writeHead(status, hdrs);
-          if (aliasReasoning) {
+          if (finishRepair) {
+            finishRepair.pipe(res);
+            finishRepair.write(first);
+            upRes.pipe(finishRepair);
+          } else if (aliasReasoning) {
             // The alias transform owns decoding from here, so a multi-byte
             // character split across the first chunk boundary stays intact.
             const out = reasoningAliasStream();
@@ -4465,8 +4565,12 @@ function forward(req, res, url, body, model, isChat, opts = {}) {
         });
       } else {
         res.writeHead(status, hdrs);
-        const out = aliasReasoning ? upRes.pipe(reasoningAliasStream()) : upRes;
-        out.pipe(res);
+        if (finishRepair) {
+          upRes.pipe(finishRepair).pipe(res);
+        } else {
+          const out = aliasReasoning ? upRes.pipe(reasoningAliasStream()) : upRes;
+          out.pipe(res);
+        }
       }
     });
 

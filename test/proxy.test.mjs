@@ -992,3 +992,44 @@ test("Compaction requests drop image parts before going upstream", { timeout: 15
   await r.text();
   assert.ok(JSON.stringify(bodies[2]).includes("image_url"), "ordinary turn keeps its image");
 });
+
+test("A buffered chat stream with finish_reason but no [DONE] is committed, not retried", { timeout: 15000 }, async (t) => {
+  let attempts = 0;
+  const base = await startProxy(t, (req, res) => {
+    attempts++;
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+    res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+  }, { PRISM_PROXY_BUFFER: "1" });
+  const reply = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "z/glm-5.4", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(reply.status, 200);
+  const text = await reply.text();
+  assert.equal(attempts, 1, "the finished stream is not retried");
+  assert.match(text, /"finish_reason"\s*:\s*"stop"/);
+  assert.ok(text.includes("[DONE]"), "missing [DONE] is appended");
+});
+
+test("A chat stream ending with [DONE] but no finish_reason gets one inserted before [DONE]", { timeout: 15000 }, async (t) => {
+  const base = await startProxy(t, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+    res.end("data: [DONE]\n\n");
+  });
+  const reply = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "z/glm-5.4", stream: true, messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(reply.status, 200);
+  const text = await reply.text();
+  const fin = text.indexOf('"finish_reason"');
+  const done = text.indexOf("[DONE]");
+  assert.ok(fin > 0 && done > fin, `finish_reason must come before [DONE]: ${text.slice(-200)}`);
+  assert.equal((text.match(/"finish_reason"/g) || []).length, 1, "exactly one finish_reason chunk");
+});
