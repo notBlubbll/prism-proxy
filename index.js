@@ -116,7 +116,7 @@ const ROOT_MODELS = new Map([
   // Same root-only family (2026-12-10): chat/completions returns 200 at the
   // bare root and the Azure-APIM 401 behind /doway/v1.
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
-  ["z/glm-5.3-flash", "/chat/completions"], ["z/glm-5.3-flashx", "/chat/completions"],
+  ["z/glm-5.3-flash", "/chat/completions"],
   ["z/glm-5.4", "/chat/completions"],
   // Dashboard /dashboard/api/models live catalog (2026-12-25): every model the
   // key can currently use is served from the bare root path.
