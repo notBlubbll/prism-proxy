@@ -1033,3 +1033,28 @@ test("A chat stream ending with [DONE] but no finish_reason gets one inserted be
   assert.ok(fin > 0 && done > fin, `finish_reason must come before [DONE]: ${text.slice(-200)}`);
   assert.equal((text.match(/"finish_reason"/g) || []).length, 1, "exactly one finish_reason chunk");
 });
+
+test("A Responses API developer role is rewritten to system before forwarding", { timeout: 15000 }, async (t) => {
+  const bodies = [];
+  const base = await startProxy(t, (req, res) => {
+    const chunks = [];
+    req.on("data", c => chunks.push(c));
+    req.on("end", () => {
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+  });
+  const r = await fetch(`${base}/v1/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer client" },
+    body: JSON.stringify({ model: "kimi-k3.1-pro", stream: false, input: [
+      { role: "developer", content: [{ type: "input_text", text: "You are helpful." }] },
+      { role: "user", content: [{ type: "input_text", text: "hi" }] },
+    ] }),
+  });
+  assert.equal(r.status, 200);
+  await r.text();
+  assert.equal(bodies[0].input[0].role, "system");
+  assert.equal(bodies[0].input[1].role, "user");
+});

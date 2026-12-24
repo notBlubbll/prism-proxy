@@ -118,6 +118,26 @@ const ROOT_MODELS = new Map([
   ["z/glm-5.2", "/chat/completions"], ["z/glm-5.3", "/chat/completions"],
   ["z/glm-5.3-flash", "/chat/completions"], ["z/glm-5.3-flashx", "/chat/completions"],
   ["z/glm-5.4", "/chat/completions"],
+  // Dashboard /dashboard/api/models live catalog (2026-12-25): every model the
+  // key can currently use is served from the bare root path.
+  ["MiniMax-M2.1", "/chat/completions"], ["MiniMax-M2.5", "/chat/completions"],
+  ["MiniMax-M2.7", "/chat/completions"], ["MiniMax-M3", "/chat/completions"],
+  ["MiniMax-M3.1-Flash", "/chat/completions"], ["MiniMax-M4", "/chat/completions"],
+  ["deepseek-v4.1-flash-1214", "/chat/completions"], ["fish-audio/s3-pro", "/chat/completions"],
+  ["gemini-3.1-flash-lite-image", "/chat/completions"], ["gemini-3.8-flash", "/chat/completions"],
+  ["gemini-4-helium", "/chat/completions"],
+  ["glm-5", "/chat/completions"], ["glm-5.1", "/chat/completions"],
+  ["glm-5.2", "/chat/completions"], ["glm-5.3", "/chat/completions"], ["glm-5.4", "/chat/completions"],
+  ["gpt-3.5-turbo", "/chat/completions"], ["gpt-6.2-sol", "/responses"],
+  ["gpt-image-1.5", "/images/generations"],
+  ["kimi-k2.5", "/chat/completions"], ["kimi-k2.6", "/chat/completions"],
+  ["kimi-k2.7-code", "/chat/completions"], ["kimi-k3", "/chat/completions"],
+  ["kimi-k3.1-pro", "/chat/completions"],
+  ["nano-banana-2.1", "/images/generations"], ["nano-banana-3", "/images/generations"],
+  ["qwen3.8-27b", "/chat/completions"], ["qwen3.8-flash", "/chat/completions"],
+  ["qwen3.8-max", "/chat/completions"], ["qwen4-35b-a3b", "/chat/completions"],
+  ["qwen4-max", "/chat/completions"],
+  ["scary/use/for/rp/only/gpt-6.1-sol", "/responses"],
 ]);
 // Models the panel's "Ping models" button checks when the request names none.
 // Root chat models are the ones the gateway still lists; a Doway model can be
@@ -3853,6 +3873,7 @@ async function handle(req, res) {
     if (isChat) body = trimOldImages(body);
     if (isMessages && model) body = normalizeClaudeThinking(body, model);
     if (isChat && model) body = normalizeGlmThinking(body, model);
+    if (isResponses && model) body = normalizeResponsesRoles(body);
     if ((isChat || isMessages) && gw.styleOverride) body = applyStyleOverride(body, gw.styleOverride, isMessages);
     if ((isChat || isMessages || isResponses) && model) body = defaultStream(body);
     // Normal chat requests too: a body bigger than the model's context is refused
@@ -4887,6 +4908,22 @@ function defaultStream(body) {
   try { json = JSON.parse(body.toString("utf8")); } catch { return body; }
   if (!json || typeof json !== "object" || "stream" in json) return body;
   json.stream = true;
+  return Buffer.from(JSON.stringify(json), "utf8");
+}
+
+// PrismRouter's OpenAI-compatible models reject the Responses API `developer`
+// role (kimi: "developer is not one of ['system', 'assistant', 'user', ...]")
+// and accept `system` everywhere. Rewrite it before forwarding.
+function normalizeResponsesRoles(body) {
+  let json;
+  try { json = JSON.parse(body.toString("utf8")); } catch { return body; }
+  let changed = false;
+  if (Array.isArray(json.input)) {
+    for (const item of json.input) {
+      if (item && typeof item === "object" && item.role === "developer") { item.role = "system"; changed = true; }
+    }
+  }
+  if (!changed) return body;
   return Buffer.from(JSON.stringify(json), "utf8");
 }
 
