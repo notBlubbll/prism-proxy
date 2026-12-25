@@ -138,6 +138,7 @@ const ROOT_MODELS = new Map([
   ["qwen3.8-max", "/chat/completions"], ["qwen4-35b-a3b", "/chat/completions"],
   ["qwen4-max", "/chat/completions"],
   ["scary/use/for/rp/only/gpt-6.1-sol", "/responses"],
+  ["gpt-6.2-astra", "/responses"], ["gpt-oss-120b", "/chat/completions"], ["gpt-oss-20b", "/chat/completions"],
 ]);
 // Models the panel's "Ping models" button checks when the request names none.
 // Root chat models are the ones the gateway still lists; a Doway model can be
